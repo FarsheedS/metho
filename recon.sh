@@ -54,7 +54,13 @@ fi
 log_info "Auto mode:  ${AUTO}"
 log_info "Output:     ${OUTPUT_DIR}"
 log_info "Threads:    ${THREADS}"
-log_info "Rate limit: ${RATE_LIMIT}/s"
+log_info "HTTP rate:  ${RATE_LIMIT}/s (target-facing httpx/Katana aggregate)"
+log_info "DNS rate:   ${DNSX_RATE_LIMIT}/s (resolver-facing dnsx aggregate)"
+if (( ${NMAP_MAX_RATE:-0} > 0 )); then
+    log_info "Scan rate:  naabu ${NAABU_RATE} pps, nmap max-rate ${NMAP_MAX_RATE} pps"
+else
+    log_info "Scan rate:  naabu ${NAABU_RATE} pps (nmap uncapped)"
+fi
 log_info "Parallel hosts (per-tool): ${PARALLEL_HOSTS}"
 log_info "Parallel domains (Phase 1): ${PARALLEL_DOMAINS}"
 if [[ "$PORT_SCAN" == true ]]; then
@@ -67,8 +73,10 @@ else
 fi
 if [[ "$SKIP_PERMUTATION" == true ]]; then
     log_info "Permutation: DISABLED (--skip-permutation)"
+elif (( ${DNSGEN_SKIP_THRESHOLD:-0} > 0 )); then
+    log_info "Permutation: dnsgen enabled (skip if > ${DNSGEN_SKIP_THRESHOLD} subdomains, max input ${DNSGEN_MAX_INPUT})"
 else
-    log_info "Permutation: dnsgen enabled (skip if > ${DNSGEN_SKIP_THRESHOLD} subdomains)"
+    log_info "Permutation: dnsgen enabled (never skipped; max input ${DNSGEN_MAX_INPUT}, output cap ${DNSGEN_MAX_OUTPUT_BYTES} bytes)"
 fi
 # Stage budgets, surfaced because they are what truncates a run's coverage and
 # the two that moved most (crawl, github-subdomains) were previously either

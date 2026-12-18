@@ -21,6 +21,12 @@ run_phase2() {
 
     log_info "═══ PHASE 2: Cloud Asset Discovery ═══"
 
+    # Truncate artifacts that this phase appends to/reads, so a reused output dir
+    # cannot import a previous run's cloud_enum/DNS/katana cloud assets.
+    : > "${pdir}/cloud_enum_assets.txt"
+    : > "${pdir}/dnsx_cloud_domains.txt"
+    : > "${pdir}/katana_cloud_assets.txt"
+
     # ── Stage 1: Cloud DNS Record Discovery ──────────────────────────────────
     # Query CNAME, MX, NS, and TXT records for all hostnames in the canonical
     # dataset to discover cloud infrastructure. CNAME chains pointing to
@@ -73,6 +79,7 @@ run_phase2() {
                     -r "${RESOLVERS_FILE:-/opt/scripts/wordlists/resolvers.txt}" \
                     -timeout "$(_dnsx_query_timeout)" \
                     -t "$(_dnsx_threads)" \
+                    -rl "$(_dnsx_rate_limit)" \
                     > "${pdir}/dnsx_output.json" 2>>"$dnsx_log" || _p2_rc=$?
             if _was_capped "$_p2_rc"; then
                 _record_truncation "all" "dnsx-cloud-records" "hit its ${_p2_cap}s cap — cloud records are partial"
@@ -137,8 +144,11 @@ run_phase2() {
     #   -l FILE     log file path (json output)
     #   -f json     structured output for jq parsing
     #   -t N        threads
-    if [[ -f /opt/tools/cloud_enum/cloud_enum.py ]]; then
+    if [[ "$CLOUD_ENUM_ENABLED" != "true" ]]; then
+        log_skip "Stage 2: Cloud_Enum skipped (disabled by default; enable with --with-cloud-enum)"
+    elif [[ -f /opt/tools/cloud_enum/cloud_enum.py ]]; then
         log_info "Stage 2: Cloud_Enum brute force"
+        log_warn "  Cloud_Enum has no request-rate option and probes third-party cloud providers — ensure the program permits it"
         local ce_start=$(_now)
         local ce_log="${pdir}/cloud_enum.stderr.log"
         : > "$ce_log"

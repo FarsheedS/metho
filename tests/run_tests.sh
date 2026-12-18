@@ -117,6 +117,38 @@ IN4="$(mktemp)"; OUT4="$(mktemp)"
 filter_in_scope_hostnames "$IN4" "$OUT4"
 t "filter_in_scope empty input -> empty output" "" "$(cat "$OUT4")"
 
+# canonical_dns_add_sources with explicit_root must reject out-of-scope names
+_od_save0="$OUTPUT_DIR"; SCOPED_WORK="$(mktemp -d)"; OUTPUT_DIR="$SCOPED_WORK"
+init_canonical_dns > /dev/null
+printf 'ok.example.com\nevil.other.com\n' > "$SCOPED_WORK/mixed.txt"
+canonical_dns_add_sources "subfaster" "$SCOPED_WORK/mixed.txt" "example.com" > /dev/null
+t "canonical explicit-root drops out-of-scope" "0" "$(_count_in "$SCOPED_WORK/canonical_dns.tsv" 'evil[.]other[.]com')"
+t "canonical explicit-root keeps in-scope" "1" "$(_count_in "$SCOPED_WORK/canonical_dns.tsv" '^ok[.]example[.]com')"
+OUTPUT_DIR="$_od_save0"
+
+# ── _filter_urls_in_scope — OPEN: pass every http(s) URL, no host filtering ──
+URLS_IN="$(mktemp)"
+printf 'https://a.example.com/x\nhttp://127.0.0.1/y\nhttps://evil.com/z\nhttps://example.com/r\nhttps://sub.example.co.uk/p\n' > "$URLS_IN"
+ROOT_DOMAINS_FILE="$SCOPE"
+t "url filter passes all http(s) URLs (open, max coverage)" \
+  "$(printf 'https://a.example.com/x\nhttp://127.0.0.1/y\nhttps://evil.com/z\nhttps://example.com/r\nhttps://sub.example.co.uk/p')" \
+  "$(_filter_urls_in_scope < "$URLS_IN")"
+
+# ── bundled wordlist resolves ──
+SUBDOMAIN_WORDLIST=""
+t "bundled subdomain wordlist resolves" "1" "$([[ -s "$(_base_subdomain_wordlist)" ]] && echo 1 || echo 0)"
+
+# ── domain file comments / wildcards normalize ──
+DOMF="$(mktemp)"; printf '# comment\nexample.com # inline\n*.foo.co.uk\r\n' > "$DOMF"
+DOMAINS_FILE="$DOMF"; DOMAINS=""
+ROOTF="$(mktemp)"
+t "domain file strips comments/wildcards/CRLF" "$(printf 'example.com\nfoo.co.uk')" "$(resolve_domain_file "$ROOTF" >/dev/null; cat "$ROOTF")"
+DOMAINS_FILE=""
+# root domain validation rejects traversal / metacharacters
+( DOMAINS="../../etc/passwd" validate_args >/dev/null 2>&1 ); [ $? -eq 1 ] \
+    && ok_valid="1" || ok_valid="0"
+t "validate_args rejects path-traversal domain" "1" "$ok_valid"
+
 # ── _resolver_file_is_plain_ips ──
 # cloud_enum's dnspython accepts bare addresses only; it rejects both
 # "doh:https://..." and the "127.0.0.1:5353" form the DoH proxy uses.
@@ -161,11 +193,17 @@ DNS_MODE="$_DNS_MODE_SAVE2"; DNSX_THREADS="$_DNSX_T_SAVE"
 # stage to re-grind. The cap now scales with batch size (default /15 q/s),
 # bounded below by DNSX_TIMEOUT and above by DNSX_CAP_CEILING.
 _DTS_SAVE="${DNSX_TIMEOUT:-}"; _DPS_SAVE="${DNSX_CAP_QUERIES_PER_SEC:-}"; _DCC_SAVE="${DNSX_CAP_CEILING:-}"
-DNSX_TIMEOUT=600; DNSX_CAP_QUERIES_PER_SEC=15; DNSX_CAP_CEILING=5400
+DNSX_TIMEOUT=600; DNSX_CAP_QUERIES_PER_SEC=15; DNSX_CAP_CEILING=5400; DNSX_RETRY=2
+METHO_DNSX_RATE=""; DNSX_RATE_LIMIT=120
 t "small batch keeps the floor"        "600"  "$(_dnsx_scaled_cap 300)"
-t "batch at the floor boundary"        "600"  "$(_dnsx_scaled_cap 9000)"
-t "large batch scales past the floor"  "2000" "$(_dnsx_scaled_cap 30000)"
+t "batch scaled with retries"           "1800" "$(_dnsx_scaled_cap 9000)"
+t "large batch hits the ceiling"        "5400" "$(_dnsx_scaled_cap 30000)"
 t "pathological batch hits the ceiling" "5400" "$(_dnsx_scaled_cap 200000)"
+DNSX_RATE_LIMIT=5
+t "low explicit dns rate scales the cap" "1800" "$(_dnsx_scaled_cap 3000)"
+t "rate-limit helper honours explicit rate" "5" "$(_dnsx_rate_limit)"
+DNSX_RATE_LIMIT=120
+t "rate-limit helper default" "120" "$(_dnsx_rate_limit)"
 DNSX_TIMEOUT="$_DTS_SAVE"; DNSX_CAP_QUERIES_PER_SEC="$_DPS_SAVE"; DNSX_CAP_CEILING="$_DCC_SAVE"
 
 # ── httpx probe is transport-aware (widen on DoH, keep UDP unchanged) ──
@@ -735,6 +773,9 @@ t "IPv6-only host is absent from the scan inventory" "0" "$(_count_in "$IPW/all_
 t "chunk size fits the cap"            "1650" "$(_naabu_chunk_hosts 3600 300 2)"
 t "chunk size is never below one"      "1"    "$(_naabu_chunk_hosts 100 300 2)"
 t "chunk size survives a zero per-host" "3300" "$(_naabu_chunk_hosts 3600 300 0)"
+t "naabu per-host seconds includes retries at 1000pps" "1" "$(_naabu_per_host_seconds 100 1000 2)"
+t "naabu per-host seconds at 100pps"                  "3" "$(_naabu_per_host_seconds 100 100 2)"
+t "naabu per-host seconds at 5pps"                    "60" "$(_naabu_per_host_seconds 100 5 2)"
 t "small target keeps its tight cap"   "700"  "$(_scaled_scan_cap 200 300 2 3600)"
 t "full chunk is bounded by the cap"   "3600" "$(_scaled_scan_cap 1650 300 2 3600)"
 t "oversized chunk is bounded too"     "3600" "$(_scaled_scan_cap 5000 300 2 3600)"
@@ -870,7 +911,8 @@ for _kv in CRAWL_STAGE_TIMEOUT=999 HTTPX_THREADS_MAX=999 WAYMORE_TIMEOUT=999 \
            DNSGEN_MAX_OUTPUT_BYTES=999 NAABU_RATE=999 NAABU_RETRIES=999 \
            NAABU_TIMEOUT=999 NAABU_TOP_PORTS=999 NAABU_TIMEOUT_MAX=999 \
            NAABU_SECONDS_PER_HOST=999 NAABU_TOTAL_TIMEOUT_MAX=999 \
-           NMAP_TIMEOUT_MAX=999 NMAP_INCLUDE_CLOUD=1 ; do
+           NMAP_TIMEOUT_MAX=999 NMAP_INCLUDE_CLOUD=1 \
+           DNSX_RATE_LIMIT=999 NMAP_MAX_RATE=999 RATE_LIMIT=999; do
     _k="${_kv%%=*}"; _v="${_kv#*=}"
     _got="$(env "$_k=$_v" bash -c "source '${SCRIPT_DIR}/lib/utils.sh' >/dev/null 2>&1; printf '%s' \"\${${_k}}\"")"
     t "knob ${_k} is settable from the environment" "$_v" "$_got"
@@ -1209,6 +1251,11 @@ printf 'http://a.this.example\n' > "${_cs_dir}/phase1/this.example/live_subdomai
 printf 'http://a.stale.example\n' > "${_cs_dir}/phase1/stale.example/live_subdomains_final.txt"
 printf 'http://a.this.example/old\n' > "${_cs_dir}/phase1/this.example/waymore_urls.txt"
 printf 'http://a.stale.example/old\n' > "${_cs_dir}/phase1/stale.example/waymore_urls.txt"
+mkdir -p "${_cs_dir}/phase1/this.example/katana" "${_cs_dir}/phase1/stale.example/katana"
+printf 'http://a.this.example/app?x=1\nhttp://127.0.0.1/internal\n' > "${_cs_dir}/phase1/this.example/katana/discovered_urls.txt"
+printf 'http://a.this.example/main.js\n' > "${_cs_dir}/phase1/this.example/katana/javascript_assets.txt"
+printf 'http://a.stale.example/x\n' > "${_cs_dir}/phase1/stale.example/katana/discovered_urls.txt"
+printf 'http://a.stale.example/x.js\n' > "${_cs_dir}/phase1/stale.example/katana/javascript_assets.txt"
 printf 'hostname\troot_domain\tdiscovery_sources\tA\tAAAA\tCNAME\tresolution_status\n' > "${_cs_dir}/canonical_dns.tsv"
 printf 'a.this.example\tthis.example\tptr-reverse\t1.2.3.4\t\t\tresolved\n' >> "${_cs_dir}/canonical_dns.tsv"
 printf 'new.this.example\tthis.example\tdnsx-cloud\t\t\t\tcname_only\n'   >> "${_cs_dir}/canonical_dns.tsv"
@@ -1226,6 +1273,16 @@ t "final_all_domains includes a dnsx-cloud discovery" "1" \
     "$(_count_in "${_cs_dir}/final/final_all_domains.txt" '^new.this.example$')"
 t "final_all_domains includes a ptr-reverse discovery" "1" \
     "$(_count_in "${_cs_dir}/final/final_all_domains.txt" '^a.this.example$')"
+t "final_discovered_urls includes in-scope crawled URL" "1" \
+    "$(_count_in "${_cs_dir}/final/final_discovered_urls.txt" 'a[.]this[.]example/app')"
+t "final_discovered_urls keeps out-of-scope URL (open)" "1" \
+    "$(_count_in "${_cs_dir}/final/final_discovered_urls.txt" '127[.]0[.]0[.]1')"
+t "final_discovered_urls excludes stale root" "0" \
+    "$(_count_in "${_cs_dir}/final/final_discovered_urls.txt" 'stale[.]example')"
+t "final_javascript_assets includes in-scope JS" "1" \
+    "$(_count_in "${_cs_dir}/final/final_javascript_assets.txt" 'a[.]this[.]example/main[.]js')"
+t "final_javascript_assets excludes stale root" "0" \
+    "$(_count_in "${_cs_dir}/final/final_javascript_assets.txt" 'stale[.]example')"
 
 echo ""
 echo "RESULT: $PASS passed, $FAIL failed"

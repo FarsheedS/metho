@@ -912,8 +912,34 @@ SKIP_PHASES=()
 # environment" path unreachable for exactly the knobs an unattended run wants to
 # pin. parse_args runs after this file is sourced, so a flag still wins over the
 # environment, which is the intended order.
-THREADS="${THREADS:-50}"
-RATE_LIMIT="${RATE_LIMIT:-100}"
+THREADS="${THREADS:-1}"
+# --rate-limit is the TARGET-FACING HTTP request budget (requests/second).
+# It bounds httpx and Katana; Phase 1 divides it across active domain workers so
+# the aggregate stays within budget. Default 5/s keeps an unconfigured run inside
+# typical VDP limits such as "no more than 5 requests/second per service".
+# Raise it deliberately only when the program's rules allow it.
+RATE_LIMIT="${RATE_LIMIT:-5}"
+# DNS resolution is a different budget: dnsx queries go to public resolvers, not
+# to the target's web services. Pinning it to the HTTP budget (5 q/s) made a
+# 29k-hostname resolution pass take hours and tripped the wall-clock caps. This
+# is the aggregate resolver-facing limit; Phase 1 divides it across workers.
+# Keep it positive; set it lower only if your resolver provider asks.
+DNSX_RATE_LIMIT="${DNSX_RATE_LIMIT:-120}"
+# Opt-in switches for stages that cannot enforce an exact request rate:
+# CeWL (no delay/rate option), SubDomainizer (no rate option), cloud_enum
+# (thread-count only, and it targets third-party cloud providers). They are
+# OFF by default so the default pipeline honours --rate-limit. Enable each one
+# explicitly only where the program permits it.
+CEWL_ENABLED="${CEWL_ENABLED:-false}"
+SUBDOMAINIZER_ENABLED="${SUBDOMAINIZER_ENABLED:-false}"
+CLOUD_ENUM_ENABLED="${CLOUD_ENUM_ENABLED:-false}"
+# Stage switches for reducing active surface. --no-crawl disables Katana (and
+# the opt-in crawlers); --no-bruteforce disables the DNS wordlist sweep.
+CRAWL_ENABLED="${CRAWL_ENABLED:-true}"
+BRUTEFORCE_ENABLED="${BRUTEFORCE_ENABLED:-true}"
+# Optional path to a custom subdomain wordlist for the Stage 4 DNS brute force.
+# Empty (default) selects the bundled wordlists/subdomains.txt (5,000 entries).
+SUBDOMAIN_WORDLIST="${SUBDOMAIN_WORDLIST:-}"
 # httpx concurrency PER PROCESS. Never passed before this existed, so httpx ran
 # at its built-in default of 50 threads.
 #
@@ -977,7 +1003,7 @@ PARALLEL_HOSTS="${PARALLEL_HOSTS:-5}"
 # gets its own canonical_dns.tsv and httpx_metadata.tsv; after all complete,
 # merge_per_domain_dns combines them into the global TSV. I/O-bound workloads
 # (DNS, HTTP) tolerate higher concurrency than CPU-bound ones.
-PARALLEL_DOMAINS="${PARALLEL_DOMAINS:-3}"
+PARALLEL_DOMAINS="${PARALLEL_DOMAINS:-1}"
 # How many hosts the wordlist-building and crawl stages may touch per domain
 # (CeWL at Stage 4a; Katana and SubDomainizer at Stage 6).
 #
@@ -1078,33 +1104,17 @@ WAYMORE_TIMEOUT="${WAYMORE_TIMEOUT:-600}"
 CLOUD_ENUM_TIMEOUT="${CLOUD_ENUM_TIMEOUT:-900}"
 
 # Cap dnsgen input subdomain count. dnsgen v2 default mode yields
-# ~800-1100 permutations per input — 500 inputs → up to ~561K candidates.
-# 500 inputs keeps resolution ≈ 6-10 min, and beyond ~500 passive subs the
-# permutation yield drops to near zero anyway (passive sources saturate
-# coverage — reconftw uses the same 500 threshold). Resolved hostnames
-# are prioritized. Set to 0 to disable the cap.
-#
-# This does NOT bound a small domain, and the arithmetic is worth stating
-# because it reads like it should. The skip test below fires at 100, so at the
-# shipped defaults any input set large enough to trip this cap has already been
-# skipped outright — the two thresholds are not independent, they are ordered,
-# and the lower one wins. The cap can therefore only ever fire when an operator
-# raises DNSGEN_SKIP_THRESHOLD above it. Bounding a sub-threshold domain is
-# DNSGEN_MAX_OUTPUT_BYTES' job instead, since the explosion happens per input
-# (a 52-input domain produced 40,362 candidates) and truncating the seed list
-# would not have moved that number.
-DNSGEN_MAX_INPUT="${DNSGEN_MAX_INPUT:-500}"
+# ~800-1100 permutations per input; the seed list is capped so a large passive
+# corpus cannot explode into hundreds of thousands of candidates. Resolved
+# hostnames are prioritized. Set to 0 to disable the cap.
+DNSGEN_MAX_INPUT="${DNSGEN_MAX_INPUT:-200}"
 
 # Skip dnsgen entirely when a domain has more than this many discovered
-# subdomains. Default is deliberately AGGRESSIVE (100): permutation multiplies
-# every input by ~800-1100 candidates, so even a "small" domain explodes (307
-# subs → 273K candidates in E2E), and empirical yield on non-tiny corpora is
-# ~0 while the DNS cost is huge — a multiplier that is ruinous across a large
-# multi-domain sweep. So by default only genuinely tiny domains (≤100 subs)
-# permute; everything else relies on passive + brute coverage. Raise it for a
-# focused single-domain deep run, use --skip-permutation to disable entirely,
-# or set to 0 to never skip (permute every domain — not recommended at scale).
-DNSGEN_SKIP_THRESHOLD="${DNSGEN_SKIP_THRESHOLD:-100}"
+# subdomains. Default 0 = never skip (permutation is part of the standard recon
+# methodology); volume is bounded by DNSGEN_MAX_INPUT and DNSGEN_MAX_OUTPUT_BYTES
+# instead. Set a positive value to skip permutation on very large sweeps, or use
+# --skip-permutation to disable it outright.
+DNSGEN_SKIP_THRESHOLD="${DNSGEN_SKIP_THRESHOLD:-0}"
 
 # Hard cap on dnsgen output size in bytes. Safety net against permutation
 # explosion before the resolution stage.
@@ -1120,11 +1130,15 @@ DNSGEN_SKIP_THRESHOLD="${DNSGEN_SKIP_THRESHOLD:-100}"
 # not lost, but a pathological blow-up is bounded.
 DNSGEN_MAX_OUTPUT_BYTES="${DNSGEN_MAX_OUTPUT_BYTES:-524288}"
 
-# Naabu packets-per-second cap for the top-1000 SYN sweep. 1000 pps is
-# reconftw's NAABU_RATE default: fast enough that 1000 hosts × 1000 ports
-# finish well within the timeout, throttled enough to avoid saturating
-# the uplink or tripping IPS on the target edge.
+# Naabu packets-per-second cap for the SYN sweep. Port scanning is a separate
+# budget from HTTP requests: a VDP's "5 requests/second" web limit does not mean
+# 5 SYN packets/second (that would make a top-100 scan of 45 hosts take hours).
+# Keep the established 1000 pps default and lower it explicitly with
+# --port-scan-rate / NAABU_RATE, or disable scanning with --no-port-scan.
 NAABU_RATE="${NAABU_RATE:-1000}"
+# Optional nmap packet-rate cap (--max-rate). 0 = unset (nmap chooses). Set via
+# --port-scan-rate, which applies the same value to naabu and nmap.
+NMAP_MAX_RATE="${NMAP_MAX_RATE:-0}"
 # Naabu SYN retransmit count. 2 matches reconftw's --max-retries default
 # (one initial probe + 2 retries): resilient to single-packet loss
 # without multiplying noise on filtered ports.
@@ -1217,6 +1231,14 @@ parse_args() {
                               esac; shift 2 ;;
             --skip-cloud)     SKIP_PHASES+=("2"); shift ;;
             --no-port-scan)   PORT_SCAN=false; shift ;;
+            --no-crawl)       CRAWL_ENABLED=false; shift ;;
+            --no-bruteforce)  BRUTEFORCE_ENABLED=false; shift ;;
+            --with-cewl)      CEWL_ENABLED=true; shift ;;
+            --with-subdomainizer) SUBDOMAINIZER_ENABLED=true; shift ;;
+            --with-cloud-enum) CLOUD_ENUM_ENABLED=true; shift ;;
+            --wordlist)       SUBDOMAIN_WORDLIST="$2"; shift 2 ;;
+            --dns-rate-limit) _require_int "$1" "$2"; DNSX_RATE_LIMIT="$2"; shift 2 ;;
+            --port-scan-rate) _require_int "$1" "$2"; NAABU_RATE="$2"; NMAP_MAX_RATE="$2"; shift 2 ;;
             --skip-permutation) SKIP_PERMUTATION=true; shift ;;
             --probe-reserved) METHO_PROBE_RESERVED=1; shift ;;
             --threads)        _require_int "$1" "$2"; THREADS="$2"; shift 2 ;;
@@ -1261,25 +1283,40 @@ parse_args() {
                 echo "  --skip-phase {1,2,3}      Skip specific phase(s)"
                 echo "  --skip-cloud              Shorthand for --skip-phase 2"
                 echo "  --no-port-scan            Skip port scanning phase"
+                echo "  --no-crawl                Skip Katana (and opt-in CeWL/SubDomainizer) web crawling"
+                echo "  --no-bruteforce           Skip the dnsx wordlist brute-force stage"
+                echo "  --with-cewl               Enable CeWL wordlist generation (OFF by default: CeWL has no rate limiter)"
+                echo "  --with-subdomainizer      Enable SubDomainizer JS scanning (OFF by default: no rate limiter)"
+                echo "  --with-cloud-enum         Enable cloud_enum bucket brute force (OFF by default: third-party cloud targets, no rps cap)"
+                echo "  --wordlist FILE           Wordlist for Stage 4 DNS brute force (default: bundled 5,000-word list)"
+                echo "  --dns-rate-limit N        Aggregate dnsx queries/second to public resolvers (default: 120; default"
+                echo "                            is divided across parallel domain workers). Independent of --rate-limit,"
+                echo "                            which bounds target-facing HTTP requests."
+                echo "  --port-scan-rate N        naabu packets/second and nmap --max-rate (default: 1000 pps for naabu,"
+                echo "                            nmap uncapped). Use --no-port-scan where scanning is not permitted."
                 echo "  --skip-permutation        Disable dnsgen permutation brute force (Stage 4b) for all domains"
                 echo "  --probe-reserved          ALSO probe hosts whose only addresses are reserved/private"
                 echo "                            (status 'bogon'). They are unreachable from the internet but"
                 echo "                            reachable on a network routed into the target's private/CGNAT"
                 echo "                            space. HTTP only — they are still never port-scanned." 
-                echo "  --threads N               Cloud_Enum thread count (default: 50). dnsx concurrency is"
-                echo "                            transport-aware — see DNSX_THREADS_DOH/_UDP"
+                echo "  --threads N               Cloud_Enum thread count (default: 1; only used with"
+                echo "                            --with-cloud-enum). dnsx concurrency is transport-aware — see"
+                echo "                            DNSX_THREADS_DOH/_UDP; dnsx rate is --dns-rate-limit"
                 echo "  --parallel-hosts N         Hosts crawled in parallel per tool (default: 5)"
-                echo "  --parallel-domains N       Root domains processed in parallel in Phase 1 (default: 3)"
+                echo "  --parallel-domains N       Root domains processed in parallel in Phase 1 (default: 1)."
+                echo "                            The HTTP budget is divided across workers; keep 1 for low rates"
                 echo "  --doh-proxy-threads N      Concurrent DoH requests the local proxy may have in"
                 echo "                            flight (default: 128). Size it to at least"
                 echo "                            parallel-domains × DNSX_THREADS_DOH, or queries queue past"
                 echo "                            dnsx's own timeout and are recorded as 'timeout'"
-                echo "  --domain-timeout N        Per-domain wall-clock cap in seconds (default: 7200; 0=off)"
-                echo "  --rate-limit N            Requests/second (default: 100)"
+                echo "  --domain-timeout N        Per-domain wall-clock cap in seconds (default: 14400; 0=off)"
+                echo "  --rate-limit N            Target-facing HTTP requests/second for httpx and Katana"
+                echo "                            (aggregate across parallel domain workers). Default: 5"
+                echo "                            dnsx uses --dns-rate-limit; port scans use --port-scan-rate"
                 echo "  --httpx-threads N         httpx threads per process (default: 150, hard maximum"
-                echo "                            ${HTTPX_THREADS_MAX}). This, not --rate-limit, is what bounds"
-                echo "                            probe throughput. Values above the maximum are clamped"
-                echo "                            and reported, not honoured silently."
+                echo "                            ${HTTPX_THREADS_MAX}). Capped to the effective per-process rate"
+                echo "                            so low rate limits do not burst; values above the maximum"
+                echo "                            are clamped and reported, not honoured silently."
                 echo "  --cewl-max-hosts N        Max live hosts CeWL may crawl for the brute-force"
                 echo "                            wordlist (default: 300; 0=unlimited)"
                 echo "  --crawl-max-hosts N       Max live hosts Katana/SubDomainizer may crawl"
@@ -1299,9 +1336,93 @@ validate_args() {
         log_error "One of --domains or --domains-file must be provided."
         exit 1
     fi
+    # A zero/negative rate is not "unlimited" — it would make every throttled
+    # tool reject its argument or spin silently. Fail fast instead.
+    if ! [[ "$RATE_LIMIT" =~ ^[0-9]+$ ]] || (( RATE_LIMIT < 1 )); then
+        log_error "--rate-limit must be a positive integer, got: $RATE_LIMIT"
+        exit 1
+    fi
+    if ! [[ "$THREADS" =~ ^[0-9]+$ ]] || (( THREADS < 1 )); then
+        log_error "--threads must be a positive integer, got: $THREADS"
+        exit 1
+    fi
+    if ! [[ "$DNSX_RATE_LIMIT" =~ ^[0-9]+$ ]] || (( DNSX_RATE_LIMIT < 1 )); then
+        log_error "--dns-rate-limit must be a positive integer, got: $DNSX_RATE_LIMIT"
+        exit 1
+    fi
+    if ! [[ "$NAABU_RATE" =~ ^[0-9]+$ ]] || (( NAABU_RATE < 1 )); then
+        log_error "--port-scan-rate / NAABU_RATE must be a positive integer, got: $NAABU_RATE"
+        exit 1
+    fi
+    if [[ ! "$NMAP_MAX_RATE" =~ ^[0-9]+$ ]]; then
+        log_error "NMAP_MAX_RATE must be a non-negative integer, got: $NMAP_MAX_RATE"
+        exit 1
+    fi
+    if [[ -n "$SUBDOMAIN_WORDLIST" && ! -s "$SUBDOMAIN_WORDLIST" ]]; then
+        log_error "--wordlist file not found or empty: $SUBDOMAIN_WORDLIST"
+        exit 1
+    fi
     if [[ -n "$DOMAINS_FILE" && ! -f "$DOMAINS_FILE" ]]; then
         log_error "Domains file not found: $DOMAINS_FILE"
         exit 1
+    fi
+    # Validate root domains before they are used in paths, regex scope filters
+    # and output directory names. Accept a leading "*." and normalize case;
+    # reject slashes, traversal, whitespace, wildcards mid-label and shell
+    # metacharacters.
+    _metho_valid_root() {
+        local d="${1#\*.}"
+        d="${d,,}"
+        [[ "$d" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$ ]]
+    }
+    if [[ -n "$DOMAINS" ]]; then
+        IFS=',' read -ra _dlist <<< "$DOMAINS"
+        for _d in "${_dlist[@]}"; do
+            _d="$(printf '%s' "$_d" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+            [[ -z "$_d" ]] && continue
+            if ! _metho_valid_root "$_d"; then
+                log_error "Invalid root domain: '$_d' (expected a hostname like example.com or *.example.com)"
+                exit 1
+            fi
+        done
+    fi
+    if [[ -n "$DOMAINS_FILE" ]]; then
+        while IFS= read -r _d; do
+            _d="${_d%%#*}"
+            _d="$(printf '%s' "$_d" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+            [[ -z "$_d" ]] && continue
+            if ! _metho_valid_root "$_d"; then
+                log_error "Invalid root domain in ${DOMAINS_FILE}: '$_d'"
+                exit 1
+            fi
+        done < "$DOMAINS_FILE"
+    fi
+    # Canonicalize user-supplied file paths: Phase 1 workers cd into
+    # phase1/<domain>, so a relative path validated here would resolve against
+    # the wrong directory later and silently fall back.
+    _metho_abs_path() {
+        local p="$1"
+        [[ -z "$p" || "$p" =~ ^https?:// ]] && { printf '%s' "$p"; return; }
+        if [[ -f "$p" ]]; then
+            printf '%s/%s' "$(cd "$(dirname "$p")" && pwd)" "$(basename "$p")"
+        else
+            printf '%s' "$p"
+        fi
+    }
+    [[ -n "$SUBDOMAIN_WORDLIST" ]] && SUBDOMAIN_WORDLIST="$(_metho_abs_path "$SUBDOMAIN_WORDLIST")"
+    [[ -n "$SUBFASTER_PROVIDER_CONFIG" ]] && SUBFASTER_PROVIDER_CONFIG="$(_metho_abs_path "$SUBFASTER_PROVIDER_CONFIG")"
+    [[ -n "$ASN_CONFIG_FILE" ]] && ASN_CONFIG_FILE="$(_metho_abs_path "$ASN_CONFIG_FILE")"
+    [[ -n "$DOMAINS_FILE" ]] && DOMAINS_FILE="$(_metho_abs_path "$DOMAINS_FILE")"
+    if [[ -n "$RESOLVERS_SOURCE" && "$RESOLVERS_SOURCE" != "$RESOLVERS_SOURCE_BUILTIN" ]]; then
+        RESOLVERS_SOURCE="$(_metho_abs_path "$RESOLVERS_SOURCE")"
+        RESOLVERS_FILE="$RESOLVERS_SOURCE"
+    fi
+    if [[ -n "$SUBFASTER_PROVIDER_CONFIG" && -f "$SUBFASTER_PROVIDER_CONFIG" ]]; then
+        local _pmode
+        _pmode=$(stat -c '%a' "$SUBFASTER_PROVIDER_CONFIG" 2>/dev/null || stat -f '%Lp' "$SUBFASTER_PROVIDER_CONFIG" 2>/dev/null || echo "")
+        if [[ -n "$_pmode" && "$_pmode" != "600" && "$_pmode" != "400" ]]; then
+            log_warn "Provider config ${SUBFASTER_PROVIDER_CONFIG} has mode ${_pmode} — it contains API keys; chmod 600 is recommended"
+        fi
     fi
     if [[ -n "$DOMAINS_FILE" && ! -s "$DOMAINS_FILE" ]]; then
         log_error "Domains file is empty: $DOMAINS_FILE"
@@ -1379,7 +1500,7 @@ validate_args() {
     # nothing validated the invariant the README states. Now something does.
     if [[ "$DNS_MODE" == "doh" ]]; then
         local _doh_pool="${DOH_PROXY_THREADS:-128}"
-        local _dnsx_each="${DNSX_THREADS:-${DNSX_THREADS_DOH:-64}}"
+        local _dnsx_each="${DNSX_THREADS:-${DNSX_THREADS_DOH:-128}}"
         local _workers="${PARALLEL_DOMAINS:-3}"
         local _dns_inflight=$(( _workers * _dnsx_each ))
         if (( _dns_inflight > _doh_pool )); then
@@ -1393,9 +1514,10 @@ validate_args() {
 # Returns the path to a file with one domain per line.
 resolve_domain_file() {
     local target="$1"
+    local _clean='s/^[[:space:]]*//;s/[[:space:]]*$//;s/^\*\.//'
 
     if [[ -n "$DOMAINS_FILE" ]]; then
-        grep -v '^\s*$' "$DOMAINS_FILE" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | sort -u > "$target"
+        grep -v '^[[:space:]]*$' "$DOMAINS_FILE" | tr -d '\r' | sed 's/#.*//' | sed "$_clean" | tr '[:upper:]' '[:lower:]' | grep -v '^$' | sort -u > "$target"
         echo "$target"
         return
     fi
@@ -1403,8 +1525,8 @@ resolve_domain_file() {
     if [[ -n "$DOMAINS" ]]; then
         IFS=',' read -ra domain_arr <<< "$DOMAINS"
         for d in "${domain_arr[@]}"; do
-            echo "$d" | xargs
-        done | sort -u > "$target"
+            printf '%s\n' "$d" | sed "$_clean"
+        done | grep -v '^$' | tr '[:upper:]' '[:lower:]' | sort -u > "$target"
         echo "$target"
         return
     fi
@@ -1479,9 +1601,6 @@ checkpoint() {
 }
 
 # ── Directory Setup ──────────────────────────────────────────────────────────
-# 777 (not u+rwX) is intentional: the container runs as root but the host
-# user mounting /output is usually a non-root uid. World-writable lets the
-# host user read, modify, and delete results without "permission denied".
 setup_dirs() {
     mkdir -p "${OUTPUT_DIR}"/{phase1,phase2,phase3,final,config}
     # A port file left by a previous run would let the readiness wait below
@@ -1515,7 +1634,11 @@ setup_dirs() {
           "${OUTPUT_DIR}/httpx_probed.txt" \
           "${OUTPUT_DIR}/httpx_metadata.tsv" \
           "${OUTPUT_DIR}/phase2/cloud_enum_results.json"
-    chmod -R 777 "$OUTPUT_DIR" 2>/dev/null || true
+    # Do not recursively chmod the output tree: /output is usually a host bind
+    # mount, and `chmod -R` as root mutates pre-existing host files and can
+    # broaden permissions on unrelated data. New files inherit umask 022 from
+    # the entrypoint (owner rw, others r) which is readable by the host user.
+    chmod 755 "$OUTPUT_DIR" 2>/dev/null || true
 }
 
 # ── Dependency Check ────────────────────────────────────────────────────────
@@ -1825,6 +1948,11 @@ httpx_probe() {
     local _httpx_timeout _httpx_threads
     _httpx_timeout=$(_httpx_probe_timeout "$_httpx_on_doh")
     _httpx_threads=$(_httpx_probe_threads "$_httpx_on_doh")
+    # Keep concurrency at or below the per-process rate. At 5 rps, 150 threads
+    # could open a burst of concurrent connections before the rate limiter
+    # paces them; capping threads makes the target-facing rate real.
+    (( _httpx_threads > _rl )) && _httpx_threads=$_rl
+    (( _httpx_threads < 1 )) && _httpx_threads=1
     (( _httpx_on_doh == 1 )) && log_info "httpx: DoH transport — ${_httpx_threads} threads, ${_httpx_timeout}s per-request timeout (DNS resolves through the local proxy)"
 
     # Bound the round. See HTTPX_TIMEOUT_MAX for why this did not exist before:
@@ -1844,6 +1972,9 @@ httpx_probe() {
         -tech-detect \
         -web-server \
         -content-length \
+        -ip \
+        -cname \
+        -location \
         -threads "$_httpx_threads" \
         -timeout "$_httpx_timeout" \
         -retries 2 \
@@ -1874,6 +2005,33 @@ httpx_probe() {
     if [[ -s "$output_json" ]]; then
         canonical_dns_merge_httpx "$output_json"
     fi
+}
+
+# ── Bundled subdomain wordlist resolution ─────────────────────────────────────
+# Returns the path to the wordlist for Stage 4 DNS brute force: an explicit
+# --wordlist/SUBDOMAIN_WORDLIST wins, otherwise the bundled wordlists/subdomains.txt
+# (works from a checkout or the container).
+_base_subdomain_wordlist() {
+    if [[ -n "${SUBDOMAIN_WORDLIST:-}" && -s "${SUBDOMAIN_WORDLIST}" ]]; then
+        printf '%s\n' "$SUBDOMAIN_WORDLIST"
+        return
+    fi
+    local libdir candidate
+    libdir="$(_metho_lib_dir 2>/dev/null || true)"
+    if [[ -n "$libdir" ]]; then
+        candidate="$(dirname "$libdir")/wordlists/subdomains.txt"
+        if [[ -s "$candidate" ]]; then printf '%s\n' "$candidate"; return; fi
+    fi
+    candidate="/opt/scripts/wordlists/subdomains.txt"
+    if [[ -s "$candidate" ]]; then printf '%s\n' "$candidate"; return; fi
+    printf '\n'
+}
+
+# ── URL scheme filter (open) ─────────────────────────────────────────────────
+# Reads URLs on stdin and prints every http(s) URL — recon tool: maximise
+# coverage, do NOT drop hosts outside the roots (scope is heads-up only).
+_filter_urls_in_scope() {
+    awk '/^https?:\/\// { print }'
 }
 
 # ── Domain Extraction ───────────────────────────────────────────────────────

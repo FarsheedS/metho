@@ -426,7 +426,7 @@ _write_waymore_urls_per_root() {
         [[ -z "$r" ]] && continue
         grep -qxF -- "$r" "$root_list" 2>/dev/null || continue
         if [[ -s "${d1}waymore_urls.txt" ]]; then
-            sort -u "${d1}waymore_urls.txt" > "${results_dir}/${r}/waymore_urls.txt"
+            _filter_urls_in_scope < "${d1}waymore_urls.txt" | sort -u > "${results_dir}/${r}/waymore_urls.txt"
         else
             : > "${results_dir}/${r}/waymore_urls.txt"
         fi

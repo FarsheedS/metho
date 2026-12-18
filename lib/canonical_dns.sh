@@ -110,15 +110,30 @@ canonical_dns_add_sources() {
     grep -v '^[[:space:]]*$' "$hostnames_file" 2>/dev/null \
         | sed 's/^[[:space:]]*//;s/[[:space:]]*$//;s/^\*\.//;s/\.$//' \
         | tr '[:upper:]' '[:lower:]' \
+        | grep -E '^[a-z0-9]([a-z0-9._-]*[a-z0-9])?$' \
+        | grep -v '\.\.' \
         | grep -v '^$' \
         | sort -u > "$norm" || true
+
+    # Scope gate: when the caller supplies a root domain, only names under that
+    # root may enter the dataset. Upstream tools (passive sources, GitHub code
+    # search, waymore, crawlers) can emit third-party hostnames; without this
+    # they were tagged with the target's root and later resolved, classified and
+    # port-scanned as if in scope.
+    local norm_root=""
+    [[ -n "$explicit_root" ]] && norm_root=$(normalize_hostname "$explicit_root")
+    if [[ -n "$norm_root" && -s "$norm" ]]; then
+        awk -v r="$norm_root" '
+            {
+                h = $0
+                if (h == r || (length(h) > length(r) + 1 && substr(h, length(h) - length(r)) == "." r)) print
+            }
+        ' "$norm" > "${norm}.scoped" && mv "${norm}.scoped" "$norm"
+    fi
 
     local added=0 skipped=0
 
     if [[ -s "$norm" ]]; then
-        local norm_root=""
-        [[ -n "$explicit_root" ]] && norm_root=$(normalize_hostname "$explicit_root")
-
         local counts="${tsv}.add_counts"
         local tmp="${tsv}.add_tmp"
 
@@ -215,13 +230,16 @@ canonical_dns_add_sources() {
 # apart between them.
 _dnsx_resolve_to() {
     local input="$1" out="$2" resolver="$3" cap="$4"
+    local rc=0
     cat "$input" | timeout "$cap" dnsx \
         -silent -a -aaaa -cname -json \
         -retry "${DNSX_RETRY}" \
         -r "$resolver" \
         -timeout "$(_dnsx_query_timeout)" \
         -t "$(_dnsx_threads)" \
-        2>>"${out}.stderr" >> "$out" || true
+        -rl "$(_dnsx_rate_limit)" \
+        2>>"${out}.stderr" >> "$out" || rc=$?
+    return "$rc"
 }
 
 # Per-query timeout handed to dnsx. A DoH answer travels as an HTTPS POST
@@ -271,6 +289,14 @@ _dnsx_threads() {
     fi
 }
 
+# Per-invocation dnsx rate limit (queries/second). Separate from --rate-limit:
+# DNS queries go to public resolvers, not to the target's services. Phase 1
+# divides DNSX_RATE_LIMIT across parallel domain workers so the aggregate stays
+# within budget.
+_dnsx_rate_limit() {
+    echo "${METHO_DNSX_RATE:-${DNSX_RATE_LIMIT:-120}}"
+}
+
 # ── Wall-clock cap for one dnsx pass ────────────────────────────────────────────
 # _dnsx_scaled_cap <query_count>
 #
@@ -292,7 +318,19 @@ _dnsx_scaled_cap() {
     local cap="${DNSX_TIMEOUT}"
     local _per_sec="${DNSX_CAP_QUERIES_PER_SEC:-15}"
     local _ceiling="${DNSX_CAP_CEILING:-5400}"
-    local scaled=$(( count / _per_sec ))
+    # A low explicit dnsx rate limit is the real throughput ceiling: sizing the
+    # cap at the 15 q/s measurement would kill a batch that the configured
+    # rate simply cannot finish in time, marking the remainder "timeout".
+    local _rate="${METHO_DNSX_RATE:-${DNSX_RATE_LIMIT:-0}}"
+    if [[ "$_rate" =~ ^[0-9]+$ ]] && (( _rate > 0 && _rate < _per_sec )); then
+        _per_sec="$_rate"
+    fi
+    # dnsx retries failed queries DNSX_RETRY times, so worst-case attempts per
+    # name is 1 + retries. Ignoring retries sized the cap for one attempt and
+    # killed batches whose corpus needed retries (now recorded, but partial).
+    local _attempts=$(( 1 + ${DNSX_RETRY:-2} ))
+    local _queries=$(( count * _attempts ))
+    local scaled=$(( (_queries + _per_sec - 1) / _per_sec ))
     (( scaled > cap )) && cap=$scaled
     (( cap > _ceiling )) && cap=$_ceiling
     echo "$cap"
@@ -385,7 +423,12 @@ canonical_dns_resolve_pending() {
     local _primary="${RESOLVERS_FILE:-/opt/scripts/wordlists/resolvers.txt}"
     : > "$dnsx_json"
     : > "${dnsx_json}.stderr"
-    _dnsx_resolve_to "$pending_file" "$dnsx_json" "$_primary" "$eff_timeout"
+    local _resolve_rc=0
+    _dnsx_resolve_to "$pending_file" "$dnsx_json" "$_primary" "$eff_timeout" || _resolve_rc=$?
+    if _was_capped "$_resolve_rc"; then
+        _record_truncation "${domain:-all}" "dnsx-resolve" "hit its ${eff_timeout}s cap over ${pending_count} host(s) — results are partial"
+        log_warn "Canonical DNS: resolve pass KILLED at its ${eff_timeout}s cap over ${pending_count} host(s) — results are PARTIAL"
+    fi
 
     # ── Health signal: answer rate, not resolution rate ─────────────────────
     # dnsx's "[WRN] N domains failed to resolve" counts QUERY ERRORS — a
@@ -435,7 +478,12 @@ canonical_dns_resolve_pending() {
             local _before_fb _err_before
             _before_fb=$(wc -l < "$dnsx_json" 2>/dev/null || echo 0)
             _err_before=$(wc -l < "${dnsx_json}.stderr" 2>/dev/null || echo 0)
-            _dnsx_resolve_to "$pending_file" "$dnsx_json" "$_fallback" "$eff_timeout"
+            local _fb_rc=0
+            _dnsx_resolve_to "$pending_file" "$dnsx_json" "$_fallback" "$eff_timeout" || _fb_rc=$?
+            if _was_capped "$_fb_rc"; then
+                _record_truncation "${domain:-all}" "dnsx-resolve-fallback" "hit its ${eff_timeout}s cap — results are partial"
+                log_warn "Canonical DNS: fallback resolve pass KILLED at its ${eff_timeout}s cap — results are PARTIAL"
+            fi
             local _after_fb _fb_ok
             _after_fb=$(wc -l < "$dnsx_json" 2>/dev/null || echo 0)
             _fb_ok=$(( _after_fb - _before_fb ))
@@ -838,13 +886,19 @@ canonical_dns_label_nxdomain() {
     log_info "Canonical DNS: confirming NXDOMAIN for ${n} unresolved hostname(s) (rcode pass, ${cap}s cap)"
 
     : > "$raw"
+    local _nx_rc=0
     cat "$pile" | timeout "$cap" dnsx \
         -silent -rcode nxdomain -json \
         -retry "${DNSX_RETRY}" \
         -r "${RESOLVERS_FILE:-/opt/scripts/wordlists/resolvers.txt}" \
         -timeout "$(_dnsx_query_timeout)" \
         -t "$(_dnsx_threads)" \
-        2>/dev/null > "$raw" || true
+        -rl "$(_dnsx_rate_limit)" \
+        2>/dev/null > "$raw" || _nx_rc=$?
+    if _was_capped "$_nx_rc"; then
+        _record_truncation "${domain:-all}" "dnsx-nxdomain" "hit its ${cap}s cap over ${n} host(s) — labels are partial"
+        log_warn "Canonical DNS: NXDOMAIN confirmation KILLED at its ${cap}s cap over ${n} host(s) — remaining rows stay 'timeout'"
+    fi
 
     jq -r '(.host | ascii_downcase | sub("^[*][.]"; "") | sub("[.]$"; ""))' "$raw" 2>/dev/null \
         | sort -u > "$map" || : > "$map"
@@ -1111,8 +1165,13 @@ canonical_dns_takeover_check() {
     cap=$(_dnsx_scaled_cap "$target_count")
 
     : > "${work}/resolve.json"
+    local _tk_rc=0
     _dnsx_resolve_to "${work}/targets.txt" "${work}/resolve.json" \
-        "${RESOLVERS_FILE:-/opt/scripts/wordlists/resolvers.txt}" "$cap"
+        "${RESOLVERS_FILE:-/opt/scripts/wordlists/resolvers.txt}" "$cap" || _tk_rc=$?
+    if _was_capped "$_tk_rc"; then
+        _record_truncation "all" "takeover-check" "resolve pass hit its ${cap}s cap over ${target_count} target(s) — verdicts are partial"
+        log_warn "Takeover check: resolve pass KILLED at its ${cap}s cap — verdicts are PARTIAL"
+    fi
 
     # Targets that answered with an address are alive. dnsx only emits what it
     # resolves, so "absent from this list" means "gave us nothing".
@@ -1129,15 +1188,24 @@ canonical_dns_takeover_check() {
         local n_unknown n_cap
         n_unknown=$(wc -l < "${work}/unknown.txt" | tr -d '[:space:]')
         n_cap=$(_dnsx_scaled_cap "$n_unknown")
+        local _tk_dead_rc=0 _tk_dnsx_rc=0
+        local _tk_prev_e=0; case $- in *e*) _tk_prev_e=1; set +e;; esac
         cat "${work}/unknown.txt" | timeout "$n_cap" dnsx \
             -silent -rcode nxdomain -json \
             -retry "${DNSX_RETRY}" \
             -r "${RESOLVERS_FILE:-/opt/scripts/wordlists/resolvers.txt}" \
             -timeout "$(_dnsx_query_timeout)" \
             -t "$(_dnsx_threads)" \
-            2>/dev/null \
-            | jq -r '(.host | ascii_downcase)' 2>/dev/null \
+            -rl "$(_dnsx_rate_limit)" \
+            2>/dev/null > "${work}/nx.json"
+        _tk_dead_rc=${PIPESTATUS[1]}
+        [[ "$_tk_prev_e" == 1 ]] && set -e
+        jq -r '(.host | ascii_downcase)' "${work}/nx.json" 2>/dev/null \
             | sort -u > "${work}/dead.txt" || : > "${work}/dead.txt"
+        if _was_capped "$_tk_dead_rc"; then
+            _record_truncation "all" "takeover-check-nxdomain" "rcode pass hit its ${n_cap}s cap over ${n_unknown} target(s) — verdicts are partial"
+            log_warn "Takeover check: NXDOMAIN pass KILLED at its ${n_cap}s cap — some targets remain 'unresolved'"
+        fi
     fi
 
     # Verdict per (host, target) pair, then a per-host roll-up so the file reads

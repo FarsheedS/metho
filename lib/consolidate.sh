@@ -133,14 +133,36 @@ run_consolidation() {
 
     # ── Waymore URLs ─────────────────────────────────────────────────────────
     # Merge all per-domain waymore URL outputs into one file, scoped to this
-    # run's roots like every other glob here.
+    # run's roots like every other glob here, and filtered to in-scope hosts.
     local -a _waymore_srcs=()
     for _d in "${_p1_dirs[@]}"; do
         _waymore_srcs+=("${_d%/}/waymore_urls.txt")
     done
-    cat "${_waymore_srcs[@]}" 2>/dev/null | sort -u > "${fdir}/final_waymore_urls.txt" || true
+    cat "${_waymore_srcs[@]}" 2>/dev/null | _filter_urls_in_scope \
+        | sort -u > "${fdir}/final_waymore_urls.txt" || true
     local waymore_total=0
     [[ -s "${fdir}/final_waymore_urls.txt" ]] && waymore_total=$(wc -l < "${fdir}/final_waymore_urls.txt")
+
+    # ── Crawled URLs and JavaScript assets ──────────────────────────────────
+    # Triage (skim.py, brute_prep.py, js_secrets.sh) consumes these two files.
+    # They were produced by an earlier version and dropped in the consolidation
+    # refactor, which silently disabled JS secret scanning and crawled-URL
+    # mining. Aggregate from this run's scoped roots and filter to in-scope
+    # hosts so third-party/127.0.0.1 snippets never enter the deliverables.
+    local -a _url_srcs=() _js_srcs=()
+    for _d in "${_p1_dirs[@]}"; do
+        _url_srcs+=("${_d%/}/katana/discovered_urls.txt")
+        _js_srcs+=("${_d%/}/katana/javascript_assets.txt" "${_d%/}/subdomainizer/javascript_assets.txt")
+    done
+    cat "${_url_srcs[@]}" 2>/dev/null | _filter_urls_in_scope \
+        | sort -u > "${fdir}/final_discovered_urls.txt" || true
+    cat "${_js_srcs[@]}" 2>/dev/null | _filter_urls_in_scope \
+        | sort -u > "${fdir}/final_javascript_assets.txt" || true
+    local discovered_url_total js_asset_total
+    discovered_url_total=$(wc -l < "${fdir}/final_discovered_urls.txt" 2>/dev/null | tr -d '[:space:]')
+    js_asset_total=$(wc -l < "${fdir}/final_javascript_assets.txt" 2>/dev/null | tr -d '[:space:]')
+    discovered_url_total=${discovered_url_total:-0}
+    js_asset_total=${js_asset_total:-0}
 
     # ── Cloud Assets (Phase 2 aggregate ∪ FINAL canonical CNAME targets) ────
     # Phase 2 builds its aggregate mid-run, before Phase 3 resolves more hosts
@@ -243,6 +265,8 @@ ASSETS DISCOVERED:
 - All Subdomains:     ${domain_total}
 - Live Web Servers:   ${live_total}
 - Waymore URLs:       ${waymore_total}
+- Crawled URLs:       ${discovered_url_total}
+- JS Assets:          ${js_asset_total}
 - Cloud Assets:       ${cloud_total}
 - ASNs:               ${asn_total}
 - Network Ranges:     ${network_total}
@@ -264,6 +288,8 @@ FILES CREATED IN final/:
 - httpx_metadata.tsv              (per-host HTTPX metadata companion to canonical_dns.tsv)
 - canonical_dns.tsv               (canonical hostname→DNS dataset)
 - final_waymore_urls.txt          (historical URLs from Waymore)
+- final_discovered_urls.txt       (in-scope URLs discovered by Katana)
+- final_javascript_assets.txt     (in-scope JavaScript assets from Katana/SubDomainizer)
 - final_cloud_assets.txt         (cloud assets)
 - final_asn_list.txt             (ASN numbers)
 - final_asn_summary.txt          (ASNs sorted by IP count)

@@ -56,22 +56,25 @@ run_phase1() {
         return 0
     }
 
-    # --rate-limit is an aggregate budget against the targets, but each
-    # parallel domain worker runs its own httpx/katana/cewl. Divide it by the
-    # number of workers actually started so a 70-domain sweep does not offer
-    # PARALLEL_DOMAINS× the configured request rate to every target at once.
+    # --rate-limit is the aggregate budget against the TARGET's HTTP services.
+    # Every active HTTP stage in a domain worker inherits one domain's share of
+    # it, and the worker count is capped so each worker gets at least 1 req/s
+    # (never a floor above the configured budget). DNS has its own aggregate
+    # budget (DNSX_RATE_LIMIT) because public resolvers are not the target.
     local _workers="${PARALLEL_DOMAINS:-3}"
+    local _budget="${RATE_LIMIT:-5}"
+    local _dns_budget="${DNSX_RATE_LIMIT:-120}"
     (( _workers > domain_count )) && _workers=$domain_count
+    (( _workers > _budget )) && _workers=$_budget
+    (( _workers > _dns_budget )) && _workers=$_dns_budget
     (( _workers < 1 )) && _workers=1
-    if [[ "$_workers" -gt 1 ]]; then
-        METHO_HTTPX_RATE=$(( ${RATE_LIMIT:-100} / _workers ))
-        (( METHO_HTTPX_RATE < 5 )) && METHO_HTTPX_RATE=5
-    else
-        METHO_HTTPX_RATE="${RATE_LIMIT:-100}"
-    fi
-    export METHO_HTTPX_RATE
+    METHO_HTTPX_RATE=$(( _budget / _workers ))
+    METHO_DNSX_RATE=$(( _dns_budget / _workers ))
+    (( METHO_HTTPX_RATE < 1 )) && METHO_HTTPX_RATE=1
+    (( METHO_DNSX_RATE < 1 )) && METHO_DNSX_RATE=1
+    export METHO_HTTPX_RATE METHO_DNSX_RATE
 
-    log_info "Processing ${domain_count} domains with ${_workers} parallel workers (per-worker httpx rate: ${METHO_HTTPX_RATE}/s, aggregate ${RATE_LIMIT:-100}/s)..."
+    log_info "Processing ${domain_count} domains with ${_workers} parallel workers (per-worker target HTTP budget: ${METHO_HTTPX_RATE}/s, aggregate ${_budget}/s; per-worker dnsx: ${METHO_DNSX_RATE}/s, aggregate ${_dns_budget}/s)..."
     bounded_parallel "$_workers" "$root_domains_file" _process_domain_wrapper
 
     # Surface incompleteness here, while the operator is still watching, rather
@@ -94,7 +97,7 @@ run_phase1() {
     # once. Clearing it restores the full --rate-limit for the single-threaded
     # probes later (Phase 3's late-window httpx pass), which share no budget
     # with anything else.
-    unset METHO_HTTPX_RATE
+    unset METHO_HTTPX_RATE METHO_DNSX_RATE
 
     # Merge all per-domain canonical DNS TSVs into the global dataset
     merge_per_domain_dns
@@ -184,6 +187,16 @@ process_domain() {
     # were not.
     export METHO_HTTPX_LEDGER="${ddir}/httpx_probed.txt"
     rm -f "$METHO_HTTPX_LEDGER" "$HTTPX_META_TSV"
+    # Clear per-domain stage artifacts so --no-crawl / --no-bruteforce / missing
+    # sources never ingest a previous run's files from a reused output dir.
+    rm -rf katana subdomainizer waymore_output
+    rm -f subfaster_results.txt crtname_results.txt crtname_raw.json \
+          github_subdomains.txt axfr_results.txt axfr_subdomains.txt \
+          waymore_urls.txt waymore_all_domains.txt waymore_subdomains.txt \
+          shuffledns_results.txt dnsgen_results.txt dnsgen_results.json \
+          subdomainizer_subdomains.txt all_subdomains_round1.txt \
+          all_subdomains_round2.txt all_subdomains_final.txt \
+          live_subdomains_round1.txt live_subdomains_round2.txt live_subdomains_final.txt
     init_canonical_dns
 
     # Seed this domain's root into the per-domain canonical dataset so the
@@ -371,79 +384,90 @@ process_domain() {
         waymore_subdomains.txt \
         2>/dev/null | sort -u > all_subdomains_round1.txt || true
 
-    if [[ -s all_subdomains_round1.txt ]]; then
-        log_success "Subdomains from passive enumeration: $(wc -l < all_subdomains_round1.txt)"
+    if [[ ! -s all_subdomains_round1.txt ]]; then
+        # Passive sources can legitimately return nothing (new domain, no
+        # GitHub token, CT outage). Active discovery must still run: the course
+        # is explicit that brute force and permutations follow passive
+        # enumeration, not replace it only when passive succeeded. Seed the
+        # in-scope apex so Round 1 can still probe it and every later stage runs.
+        log_warn "No subdomains found from passive enumeration for $domain — continuing with the root apex and active discovery"
+        printf '%s\n' "$domain" > all_subdomains_round1.txt
+    fi
+    log_success "Subdomains from passive enumeration: $(wc -l < all_subdomains_round1.txt)"
 
-        # Resolve all pending hostnames through DNSx into the canonical dataset
-        canonical_dns_resolve_pending
+    # Resolve all pending hostnames through DNSx into the canonical dataset
+    canonical_dns_resolve_pending
 
-        # Circuit breaker: if NOTHING resolved and every host is bogon/timeout,
-        # DNS is broken (fake-IP VPN hijacking UDP/53 -> 198.18.x.x, or public
-        # resolvers unreachable). Brute-force + dnsgen would then spend many
-        # minutes resolving names that cannot resolve. Skip them for this
-        # domain; passive results are already saved, so no data is lost.
-        if [[ "${CANONICAL_LAST_RESOLVED:-0}" -eq 0 \
-              && $(( ${CANONICAL_LAST_BOGON:-0} + ${CANONICAL_LAST_TIMEOUT:-0} )) -ge 5 ]]; then
-            _dns_dead=1
-            log_warn "DNS looks BROKEN for $domain: 0 resolved, ${CANONICAL_LAST_BOGON:-0} bogon / ${CANONICAL_LAST_TIMEOUT:-0} timeout"
-            log_warn "  Likely a fake-IP VPN hijacking UDP/53 (198.18.x.x) or blocked public resolvers."
-            log_warn "  Skipping brute-force + dnsgen for $domain (cannot resolve). Fix DNS (disconnect VPN / use TCP resolvers) and re-run."
-        fi
+    # Circuit breaker: if NOTHING resolved and every host is bogon/timeout,
+    # DNS is broken (fake-IP VPN hijacking UDP/53 -> 198.18.x.x, or public
+    # resolvers unreachable). Brute-force + dnsgen would then spend many
+    # minutes resolving names that cannot resolve. Skip them for this
+    # domain; passive results are already saved, so no data is lost.
+    if [[ "${CANONICAL_LAST_RESOLVED:-0}" -eq 0 \
+          && $(( ${CANONICAL_LAST_BOGON:-0} + ${CANONICAL_LAST_TIMEOUT:-0} )) -ge 5 ]]; then
+        _dns_dead=1
+        log_warn "DNS looks BROKEN for $domain: 0 resolved, ${CANONICAL_LAST_BOGON:-0} bogon / ${CANONICAL_LAST_TIMEOUT:-0} timeout"
+        log_warn "  Likely a fake-IP VPN hijacking UDP/53 (198.18.x.x) or blocked public resolvers."
+        log_warn "  Skipping brute-force + dnsgen for $domain (cannot resolve). Fix DNS (disconnect VPN / use TCP resolvers) and re-run."
+    fi
 
-        # ── Settle confirmed NXDOMAINs NOW, before anything retries them ────
-        # This pass used to run only at the top of Phase 3 — i.e. after Phase 1
-        # Stage 7 AND Phase 3 Stage 1 had each re-ground the entire timeout
-        # pile, spending the retry budget on names that were never going to
-        # exist. Measured against one real 240-host sample of a timeout pile:
-        # 84% NXDOMAIN, 10% SERVFAIL, 5% NODATA (name exists, has no address).
-        #
-        # Settling first turns a 16,178-host retry set into roughly 1,700 and
-        # makes each dead name cost ONE query instead of three or four. That
-        # is the whole point on a network where bulk DNS is the constrained
-        # resource: the retry passes are what flood it.
-        #
-        # The rcode pass only promotes a host to "nxdomain" when the resolver
-        # positively confirms it, so the conservative "timeout" label survives
-        # for SERVFAIL and every other unconfirmed case. Nothing is written off
-        # on a guess — which is why hoisting is safe where a blanket
-        # "timeout means dead" assumption would not be.
-        #
-        # Skipped when the circuit breaker fired: with DNS dead the whole pile
-        # is unaskable, and an rcode pass would confirm nothing.
-        if [[ "${_dns_dead:-0}" != "1" ]]; then
-            canonical_dns_label_nxdomain
-        fi
+    # ── Settle confirmed NXDOMAINs NOW, before anything retries them ────
+    # This pass used to run only at the top of Phase 3 — i.e. after Phase 1
+    # Stage 7 AND Phase 3 Stage 1 had each re-ground the entire timeout
+    # pile, spending the retry budget on names that were never going to
+    # exist. Measured against one real 240-host sample of a timeout pile:
+    # 84% NXDOMAIN, 10% SERVFAIL, 5% NODATA (name exists, has no address).
+    #
+    # Settling first turns a 16,178-host retry set into roughly 1,700 and
+    # makes each dead name cost ONE query instead of three or four. That
+    # is the whole point on a network where bulk DNS is the constrained
+    # resource: the retry passes are what flood it.
+    #
+    # The rcode pass only promotes a host to "nxdomain" when the resolver
+    # positively confirms it, so the conservative "timeout" label survives
+    # for SERVFAIL and every other unconfirmed case. Nothing is written off
+    # on a guess — which is why hoisting is safe where a blanket
+    # "timeout means dead" assumption would not be.
+    #
+    # Skipped when the circuit breaker fired: with DNS dead the whole pile
+    # is unaskable, and an rcode pass would confirm nothing.
+    if [[ "${_dns_dead:-0}" != "1" ]]; then
+        canonical_dns_label_nxdomain
+    fi
 
-        # Extract resolved hostnames for HTTPx probing. Scope to THIS domain
-        # (the canonical dataset holds every domain processed so far) so a host
-        # resolved under an earlier domain is not re-probed here — before this
-        # filter, Round 1 re-probed all prior domains' hosts each iteration
-        # (O(N²) overall). Only resolved hosts are probed, never the raw
-        # candidate list.
-        canonical_dns_extract_probeable \
-            | grep -E "(^|\.)${domain//./\\.}$" > live_candidates_round1.txt || true
+    # Extract resolved hostnames for HTTPx probing. Scope to THIS domain
+    # (the canonical dataset holds every domain processed so far) so a host
+    # resolved under an earlier domain is not re-probed here — before this
+    # filter, Round 1 re-probed all prior domains' hosts each iteration
+    # (O(N²) overall). Only resolved hosts are probed, never the raw
+    # candidate list.
+    canonical_dns_extract_probeable \
+        | grep -E "(^|\.)${domain//./\\.}$" > live_candidates_round1.txt || true
 
-        if [[ -s live_candidates_round1.txt ]]; then
-            httpx_probe live_candidates_round1.txt httpx_results_round1.json
-            [[ -s httpx_results_round1.json ]] && jq -r '.url' httpx_results_round1.json | sort -u > live_subdomains_round1.txt || true
-        else
-            log_warn "No resolved subdomains to probe with HTTPx"
-            : > live_subdomains_round1.txt
-        fi
+    if [[ -s live_candidates_round1.txt ]]; then
+        httpx_probe live_candidates_round1.txt httpx_results_round1.json
+        [[ -s httpx_results_round1.json ]] && jq -r '.url' httpx_results_round1.json | sort -u > live_subdomains_round1.txt || true
     else
-        log_warn "No subdomains found from passive enumeration for $domain"
-        cd "$pdir" || return 1
-        return 0
+        log_warn "No resolved subdomains to probe with HTTPx"
+        : > live_subdomains_round1.txt
     fi
 
     # ── Stage 4: Brute Force with Custom Wordlist ──────────────────────────
     log_info "Stage 4: Brute force subdomain discovery"
 
-    # Step 4a: Generate custom wordlist with CeWL
+    # Step 4a: Build the brute-force wordlist: bundled dictionary + optional
+    # CeWL words from the live hosts.
     mkdir -p wordlists
+    local _base_wordlist
+    _base_wordlist=$(_base_subdomain_wordlist)
     : > wordlists/custom_wordlist.txt
+    if [[ -n "$_base_wordlist" && -s "$_base_wordlist" ]]; then
+        cp "$_base_wordlist" wordlists/custom_wordlist.txt
+        log_info "Base subdomain wordlist: ${_base_wordlist} ($(wc -l < "$_base_wordlist" | tr -d ' ') words)"
+    fi
 
-    if [[ -s live_subdomains_round1.txt ]] && command -v cewl &>/dev/null; then
+    if [[ "$CRAWL_ENABLED" == "true" && "$CEWL_ENABLED" == "true" && "$BRUTEFORCE_ENABLED" == "true" && -s live_subdomains_round1.txt ]] && command -v cewl &>/dev/null; then
+        log_warn "CeWL is enabled explicitly and has no request-rate option — verify it stays within the program's limit"
         # Per-host worker: crawl one URL for words into its own temp file so
         # concurrent CeWL processes never contend on a shared file.
         local _cewl_tmpdir="wordlists/.perhost"
@@ -475,24 +499,21 @@ process_domain() {
             bounded_parallel "${PARALLEL_HOSTS:-5}" "$_cewl_in" _cewl_one_host
         rm -f "$_cewl_in"
 
-        cat "$_cewl_tmpdir"/*.txt 2>/dev/null > wordlists/custom_wordlist.txt || :
-        rm -rf "$_cewl_tmpdir"
-        sort -u wordlists/custom_wordlist.txt -o wordlists/custom_wordlist.txt
-
-        # Final label-sanity filter. Digits are ALLOWED (token must merely
-        # start with a letter): --with-numbers deliberately keeps tokens
-        # like s3, mx1, iso9001, php7 — real subdomain labels — and a
-        # previous version of this filter stripped every digit-containing
-        # token, silently nullifying --with-numbers. Leading-digit tokens
-        # are still dropped.
-        awk 'length >= 3 && length <= 20' wordlists/custom_wordlist.txt | \
+        cat "$_cewl_tmpdir"/*.txt 2>/dev/null | \
+            awk 'length >= 3 && length <= 20' | \
             grep -E '^([a-z][a-z0-9_-]*[a-z0-9]|[a-z])$' | \
-            sort -u -o wordlists/custom_wordlist.txt || true
+            sort -u > wordlists/cewl_wordlist.txt || : > wordlists/cewl_wordlist.txt
+        rm -rf "$_cewl_tmpdir"
+        if [[ -s wordlists/cewl_wordlist.txt ]]; then
+            cat wordlists/custom_wordlist.txt wordlists/cewl_wordlist.txt 2>/dev/null \
+                | sort -u > wordlists/custom_wordlist.txt.new \
+                && mv wordlists/custom_wordlist.txt.new wordlists/custom_wordlist.txt
+        fi
     fi
 
-    # Fallback: use a minimal default wordlist if CeWL didn't produce anything
+    # Fallback: use a minimal default wordlist if neither source produced anything
     if [[ ! -s wordlists/custom_wordlist.txt ]]; then
-        log_warn "CeWL produced no results, using default wordlist"
+        log_warn "No bundled wordlist and no CeWL results, using minimal default wordlist"
         cat > wordlists/custom_wordlist.txt <<'WORDBASE'
 www
 mail
@@ -583,12 +604,15 @@ dns
 WORDBASE
     fi
 
-    log_info "Wordlist size: $(wc -l < wordlists/custom_wordlist.txt) unique words (CeWL-filtered)"
+    log_info "Wordlist size: $(wc -l < wordlists/custom_wordlist.txt) unique words"
 
     # Step 4b: dnsx brute force (replaces shuffledns — same wildcard detection,
     # faster, no massdns dependency). dnsx -auto-wildcard filters wildcard
     # subdomains (equivalent to shuffledns -sw). -t 500 for high throughput.
-    if [[ "$_dns_dead" == 1 ]]; then
+    if [[ "$BRUTEFORCE_ENABLED" != "true" ]]; then
+        log_skip "Stage 4 brute-force skipped (--no-bruteforce)"
+        : > shuffledns_results.txt
+    elif [[ "$_dns_dead" == 1 ]]; then
         log_skip "Stage 4 brute-force skipped for $domain (DNS broken — see Stage 3)"
     elif command -v dnsx &>/dev/null; then
         if [[ ! -s ${RESOLVERS_FILE:-/opt/scripts/wordlists/resolvers.txt} ]]; then
@@ -600,7 +624,11 @@ WORDBASE
         local bruteforce_log="bruteforce.debug.log"
         : > "$bruteforce_log"
         local bruteforce_exit=0
-        timeout "${BRUTEFORCE_TIMEOUT:-900}" dnsx \
+        local _bf_timeout="${BRUTEFORCE_TIMEOUT:-900}"
+        local _bf_scaled
+        _bf_scaled=$(_dnsx_scaled_cap "$(wc -l < wordlists/custom_wordlist.txt)")
+        (( _bf_scaled > _bf_timeout )) && _bf_timeout=$_bf_scaled
+        timeout "$_bf_timeout" dnsx \
             -d "$domain" \
             -w wordlists/custom_wordlist.txt \
             -r "${RESOLVERS_FILE:-/opt/scripts/wordlists/resolvers.txt}" \
@@ -608,12 +636,13 @@ WORDBASE
             -auto-wildcard \
             -duc -silent \
             -t "$(_dnsx_threads)" \
+            -rl "$(_dnsx_rate_limit)" \
             -o shuffledns_results.txt \
             >> "$bruteforce_log" 2>&1 || bruteforce_exit=$?
 
         if _was_capped "$bruteforce_exit"; then
-            _record_truncation "$domain" "dnsx-bruteforce" "hit its ${BRUTEFORCE_TIMEOUT:-900}s cap — brute-force coverage is partial"
-            log_warn "dnsx bruteforce was KILLED at its ${BRUTEFORCE_TIMEOUT:-900}s cap — coverage is PARTIAL (see ${bruteforce_log})"
+            _record_truncation "$domain" "dnsx-bruteforce" "hit its ${_bf_timeout}s cap — brute-force coverage is partial"
+            log_warn "dnsx bruteforce was KILLED at its ${_bf_timeout}s cap — coverage is PARTIAL (see ${bruteforce_log})"
             tail -5 "$bruteforce_log" 2>/dev/null | sed 's/^/    /'
         elif [[ "$bruteforce_exit" -ne 0 ]]; then
             log_warn "dnsx bruteforce exited with code ${bruteforce_exit} — see ${bruteforce_log}"
@@ -700,16 +729,16 @@ WORDBASE
         # DNSGEN_MAX_OUTPUT_BYTES, because the explosion is per input (52 inputs
         # produced 40,362 candidates) and truncating the seed list cannot bound
         # it.
-        local _dnsgen_skip="${DNSGEN_SKIP_THRESHOLD:-100}"
+        local _dnsgen_skip="${DNSGEN_SKIP_THRESHOLD:-0}"
         [[ "$_dnsgen_skip" -eq 0 ]] && _dnsgen_skip=$((1<<62))
-        local _dnsgen_max="${DNSGEN_MAX_INPUT:-500}"
+        local _dnsgen_max="${DNSGEN_MAX_INPUT:-200}"
         local _dnsgen_in_count=0
         [[ -s dnsgen_input.txt ]] && _dnsgen_in_count=$(wc -l < dnsgen_input.txt)
 
         if [[ "$_dnsgen_in_count" -gt "$_dnsgen_skip" ]]; then
             log_skip "  dnsgen skipped entirely: ${_dnsgen_in_count} subdomains exceed DNSGEN_SKIP_THRESHOLD=${_dnsgen_skip} (large target — permutations historically yield ~0 here and cost hours of DNS)"
             : > dnsgen_results.txt
-        elif [[ -s dnsgen_input.txt && "$_dnsgen_in_count" -gt "$_dnsgen_max" ]]; then
+        elif [[ -s dnsgen_input.txt && "$_dnsgen_max" -gt 0 && "$_dnsgen_in_count" -gt "$_dnsgen_max" ]]; then
             log_warn "  dnsgen input capped: $_dnsgen_in_count → $_dnsgen_max (resolved hosts prioritized)"
             local _tsv="${CANONICAL_DNS_TSV:-${OUTPUT_DIR}/canonical_dns.tsv}"
             # Extract resolved hostnames from canonical DNS, fall back to head
@@ -751,21 +780,32 @@ WORDBASE
             # uses. The byte cap downstream means dnsgen is the first stage of
             # this pipeline (index 0).
             local _dg_prev_e=0 _dg_rc=0
+            local _dg_cap="${DNSGEN_MAX_OUTPUT_BYTES:-524288}"
+            local _dg_raw="dnsgen_permutations.raw"
             case $- in *e*) _dg_prev_e=1; set +e;; esac
             timeout "${DNSGEN_TIMEOUT:-120}" dnsgen dnsgen_input.txt \
                 < /dev/null 2>/dev/null \
-                | head -c "${DNSGEN_MAX_OUTPUT_BYTES:-26214400}" \
-                | grep -E '^[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?)+$' \
-                > dnsgen_permutations.txt
+                | head -c "$_dg_cap" > "$_dg_raw"
             _dg_rc=${PIPESTATUS[0]}
             [[ "$_dg_prev_e" == 1 ]] && set -e
             if _was_capped "$_dg_rc"; then
                 _record_truncation "$domain" "dnsgen" "hit its ${DNSGEN_TIMEOUT:-120}s cap — permutations are partial"
                 log_warn "dnsgen was KILLED at its ${DNSGEN_TIMEOUT:-120}s cap — the permutation set is PARTIAL"
             fi
+            grep -E '^[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?)+$' \
+                "$_dg_raw" > dnsgen_permutations.txt || : > dnsgen_permutations.txt
 
-            # Drop a possibly-truncated last line (head -c cuts mid-line)
-            [[ -s dnsgen_permutations.txt ]] && sed -i '$ d' dnsgen_permutations.txt 2>/dev/null || true
+            # Drop a possibly-truncated last line ONLY when the raw stream hit
+            # the byte cap (head -c cuts mid-line). Deleting it unconditionally
+            # removed the last valid permutation on every run.
+            local _dg_bytes
+            _dg_bytes=$(wc -c < "$_dg_raw" 2>/dev/null | tr -d '[:space:]')
+            rm -f "$_dg_raw"
+            if [[ "${_dg_bytes:-0}" -ge "$_dg_cap" ]]; then
+                _record_truncation "$domain" "dnsgen-output" "candidate list hit DNSGEN_MAX_OUTPUT_BYTES=${_dg_cap} — permutations truncated"
+                log_warn "dnsgen output hit its ${_dg_cap}-byte cap — the permutation set is TRUNCATED"
+                [[ -s dnsgen_permutations.txt ]] && sed -i '$ d' dnsgen_permutations.txt 2>/dev/null || true
+            fi
 
             if [[ -s dnsgen_permutations.txt ]]; then
                 local perm_count
@@ -777,19 +817,23 @@ WORDBASE
                 # shuffledns -sw). -wt 1 = strict per-host wildcard check.
                 # -t 500 = high thread count (dnsx defaults to 100; we need
                 # massdns-level throughput for bulk permutation resolution).
-                # Dynamic timeout: scale with permutation count so large
-                # sets aren't killed prematurely.
+                # Dynamic timeout scaled to the candidate count and the actual
+                # DNS rate so a large set is not killed prematurely.
                 local _resolve_timeout
-                _resolve_timeout=$(( perm_count / 100 ))
-                (( _resolve_timeout < 300 )) && _resolve_timeout=300
-                (( _resolve_timeout > 3600 )) && _resolve_timeout=3600
+                _resolve_timeout=$(_dnsx_scaled_cap "$perm_count")
 
+                local _perm_rc=0
                 timeout "$_resolve_timeout" dnsx \
                     -l dnsgen_permutations.txt \
                     -silent -wd "$domain" -wt 1 \
                     -r "${RESOLVERS_FILE:-/opt/scripts/wordlists/resolvers.txt}" \
-                    -t "$(_dnsx_threads)" -timeout "$(_dnsx_query_timeout)" -json \
-                    < /dev/null 2>/dev/null > dnsgen_results.json || true
+                    -t "$(_dnsx_threads)" -timeout "$(_dnsx_query_timeout)" \
+                    -rl "$(_dnsx_rate_limit)" -json \
+                    < /dev/null 2>/dev/null > dnsgen_results.json || _perm_rc=$?
+                if _was_capped "$_perm_rc"; then
+                    _record_truncation "$domain" "dnsgen-resolve" "hit its ${_resolve_timeout}s cap over ${perm_count} candidates — results are partial"
+                    log_warn "dnsgen resolution was KILLED at its ${_resolve_timeout}s cap — the permutation results are PARTIAL"
+                fi
 
                 if [[ -s dnsgen_results.json ]]; then
                     jq -r '.host // empty' dnsgen_results.json 2>/dev/null \
@@ -911,11 +955,27 @@ WORDBASE
     #   -ob -or      omit response body and raw request/response from JSONL
     #   -silent      suppress banner and progress
     (
-    if command -v katana &>/dev/null && [[ -s live_subdomains_round2.txt ]]; then
+    if [[ "$CRAWL_ENABLED" == "true" ]] && command -v katana &>/dev/null && [[ -s live_subdomains_round2.txt ]]; then
         mkdir -p katana
         : > katana/raw_output.jsonl
         local ka_tmp="katana/.perhost"
         mkdir -p "$ka_tmp"; rm -f "$ka_tmp"/*
+
+        # Katana runs one process per host and PARALLEL_HOSTS host processes
+        # at once, so its per-process -rl must be the domain budget divided by
+        # the crawl concurrency. This keeps the aggregate at or below the
+        # configured --rate-limit budget.
+        local _ka_rate="${METHO_HTTPX_RATE:-${RATE_LIMIT:-5}}"
+        local _ka_par="${PARALLEL_HOSTS:-5}"
+        (( _ka_par > _ka_rate )) && _ka_par=$_ka_rate
+        (( _ka_par < 1 )) && _ka_par=1
+        local _ka_rl=$(( _ka_rate / _ka_par ))
+        (( _ka_rl < 1 )) && _ka_rl=1
+        # At low rates, concurrency itself would burst requests before the
+        # rate limiter paces them. Keep concurrency <= the per-process rate.
+        local _ka_conc=20
+        (( _ka_conc > _ka_rl )) && _ka_conc=$_ka_rl
+        (( _ka_conc < 1 )) && _ka_conc=1
 
         _katana_one_host() {
             local url="$1" tag
@@ -927,8 +987,8 @@ WORDBASE
             # -ct was dead config.
             timeout "${KATANA_TIMEOUT:-600}" katana -u "$url" -d 3 -jc -j \
                 -ob -or \
-                -timeout 30 -c 20 -p 1 \
-                -retry 2 -rd 1 -rl 10 \
+                -timeout 30 -c "$_ka_conc" -p 1 \
+                -retry 2 -rl "$_ka_rl" \
                 -ct "${KATANA_CRAWL_DURATION:-9m}" \
                 -silent \
                 < /dev/null > "${ka_tmp}/${tag}.jsonl" 2>/dev/null || true
@@ -944,10 +1004,10 @@ WORDBASE
         _ka_counts=$(_cap_crawl_hosts live_subdomains_round2.txt "${CRAWL_MAX_HOSTS:-300}" "$_ka_in" "Katana")
         _ka_kept="${_ka_counts%% *}"; _ka_all="${_ka_counts##* }"
 
-        log_info "Katana: crawling ${_ka_kept} of ${_ka_all} hosts (katana cap ${KATANA_CRAWL_DURATION:-9m}, hard timeout ${KATANA_TIMEOUT:-600}s, ${PARALLEL_HOSTS:-5} in parallel, stage budget ${CRAWL_STAGE_TIMEOUT:-1800}s)..."
+        log_info "Katana: crawling ${_ka_kept} of ${_ka_all} hosts (katana cap ${KATANA_CRAWL_DURATION:-9m}, rate ${_ka_rl}/s per process × ${_ka_par} parallel ≤ ${_ka_rate}/s, hard timeout ${KATANA_TIMEOUT:-600}s, stage budget ${CRAWL_STAGE_TIMEOUT:-1800}s)..."
         METHO_STAGE_LABEL="Katana" \
         METHO_STAGE_DEADLINE="$(_stage_deadline "${CRAWL_STAGE_TIMEOUT:-1800}")" \
-            bounded_parallel "${PARALLEL_HOSTS:-5}" "$_ka_in" _katana_one_host
+            bounded_parallel "$_ka_par" "$_ka_in" _katana_one_host
         rm -f "$_ka_in"
 
         cat "$ka_tmp"/*.jsonl 2>/dev/null > katana/raw_output.jsonl || : > katana/raw_output.jsonl
@@ -993,7 +1053,9 @@ WORDBASE
         fi
         rm -rf "$ka_tmp"
     else
-        if ! command -v katana &>/dev/null; then
+        if [[ "$CRAWL_ENABLED" != "true" ]]; then
+            log_skip "Katana skipped (--no-crawl)"
+        elif ! command -v katana &>/dev/null; then
             log_warn "Katana not found, skipping web crawling"
         else
             log_skip "Katana skipped (no live hosts to crawl)"
@@ -1010,7 +1072,8 @@ WORDBASE
     # Each per-host scan is wrapped in `timeout` so a single slow/unreachable
     # URL can't stall the whole stage for hours.
     (
-    if [[ -f /opt/tools/SubDomainizer/SubDomainizer.py ]] && [[ -s live_subdomains_round2.txt ]]; then
+    if [[ "$SUBDOMAINIZER_ENABLED" == "true" && "$CRAWL_ENABLED" == "true" ]] && [[ -f /opt/tools/SubDomainizer/SubDomainizer.py ]] && [[ -s live_subdomains_round2.txt ]]; then
+        log_warn "SubDomainizer is enabled explicitly and has no request-rate option — verify it stays within the program's limit"
         mkdir -p subdomainizer
         : > subdomainizer/raw_output.txt
         : > subdomainizer/stdout.log
@@ -1066,7 +1129,11 @@ WORDBASE
             log_info "Subdomainizer: ran on ${_sd_kept:-0} of ${_sd_all:-0} hosts, nothing found"
         fi
     else
-        log_skip "Subdomainizer skipped (tool missing or no live hosts)"
+        if [[ "$SUBDOMAINIZER_ENABLED" != "true" || "$CRAWL_ENABLED" != "true" ]]; then
+            log_skip "SubDomainizer skipped (disabled by default; enable with --with-subdomainizer)"
+        else
+            log_skip "SubDomainizer skipped (tool missing or no live hosts)"
+        fi
     fi
     ) &
     local _sd_pid=$!

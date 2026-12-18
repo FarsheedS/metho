@@ -31,6 +31,18 @@ _naabu_chunk_hosts() { # <cap> <base_overhead> <seconds_per_host>
     echo "$n"
 }
 
+# Conservative seconds a host needs at a given port count, packet rate and
+# retransmit count. Retries matter: ports x (1 + retries) packets are sent per
+# host, so ignoring them made the per-chunk cap shorter than the sweep itself at
+# low --port-scan-rate values (every chunk killed with 0 hosts scanned).
+_naabu_per_host_seconds() { # <ports> <rate_pps> [retries]
+    local ports="${1:-100}" rate="${2:-1000}" retries="${3:-2}"
+    (( rate < 1 )) && rate=1
+    local per=$(( (ports * (1 + retries) + rate - 1) / rate ))
+    (( per < 1 )) && per=1
+    echo "$per"
+}
+
 # Group hosts by the exact set of ports naabu found open on them, so nmap -sV
 # probes each host ONLY on its own open ports instead of one global union applied
 # to every host. That union re-probed ~98 closed ports per host under -Pn and
@@ -269,6 +281,7 @@ run_phase3() {
             -r "${RESOLVERS_FILE:-/opt/scripts/wordlists/resolvers.txt}" \
             -timeout "$(_dnsx_query_timeout)" \
             -t "$(_dnsx_threads)" \
+            -rl "$(_dnsx_rate_limit)" \
             > "${pdir}/.ptr_raw.txt" 2>/dev/null || _ptr_rc=$?
         sort -u "${pdir}/.ptr_raw.txt" > "${pdir}/ptr_hostnames.txt" 2>/dev/null \
             || : > "${pdir}/ptr_hostnames.txt"
@@ -474,6 +487,11 @@ run_phase3() {
             # bounded total. Chunks are SEQUENTIAL on purpose: -rate is per
             # process, so concurrent chunks would multiply the packet rate,
             # which is the one thing the rate limit exists to prevent.
+            # Naabu has its own packet-rate budget (NAABU_RATE, default 1000
+            # pps). It is deliberately NOT tied to --rate-limit: a web
+            # requests/second limit does not mean 5 SYN packets/second.
+            # Use --port-scan-rate to lower it, or --no-port-scan to skip
+            # port scanning entirely where a program does not permit it.
             local _naabu_rate="${NAABU_RATE:-1000}"
             local _naabu_ports="${NAABU_TOP_PORTS:-100}"
             # These fallbacks must match the declarations in lib/utils.sh. They
@@ -483,6 +501,9 @@ run_phase3() {
             # the chunk count the moment the declaration is removed or reordered)
             # and lets one hung chunk cost an hour instead of twenty minutes.
             local _per_host="${NAABU_SECONDS_PER_HOST:-1}"
+            local _rate_per_host
+            _rate_per_host=$(_naabu_per_host_seconds "$_naabu_ports" "$_naabu_rate" "${NAABU_RETRIES:-2}")
+            (( _rate_per_host > _per_host )) && _per_host=$_rate_per_host
             local _base="${NAABU_TIMEOUT_BASE:-300}"
             local _cap="${NAABU_TIMEOUT_MAX:-1200}"
 
@@ -633,6 +654,10 @@ run_phase3() {
             : > "${pdir}/port_scan_results.txt"
             : > "${pdir}/nmap_ports_excluded.txt"
             local _nmap_rc=0 _nmap_cap
+            local -a _nmap_rate_args=()
+            if [[ "${NMAP_MAX_RATE:-0}" =~ ^[0-9]+$ ]] && (( NMAP_MAX_RATE > 0 )); then
+                _nmap_rate_args=(--max-rate "$NMAP_MAX_RATE")
+            fi
             if [[ "$naabu_found" -gt 0 ]]; then
                 local _nmap_target_count _grp_total
                 cut -d: -f1 "${pdir}/naabu_ip_ports.txt" | sort -u > "${pdir}/nmap_target_hosts.txt"
@@ -656,6 +681,7 @@ run_phase3() {
                     printf '%s\n' $_ips \
                         | timeout "$_remain" nmap -Pn -n -iL - \
                             -p "$_portset" -sV --open --max-retries 2 \
+                            ${_nmap_rate_args[@]+"${_nmap_rate_args[@]}"} \
                             --min-hostgroup 64 --min-parallelism 16 \
                             -oG - 2>/dev/null >> "${pdir}/port_scan_results.txt" || _grp_rc=$?
                     if (( _grp_rc == 124 )); then _capped=1; break; fi
@@ -678,6 +704,7 @@ run_phase3() {
                 log_info "  Stage 4b: Nmap -sV fallback on ${_fb_count} candidate(s) × fixed port list (naabu found nothing; cap ${_nmap_cap}s)"
                 timeout "$_nmap_cap" nmap -Pn -n -iL "${pdir}/nmap_candidates.txt" \
                     -p "$_fb_ports" -sV --open --max-retries 2 \
+                    ${_nmap_rate_args[@]+"${_nmap_rate_args[@]}"} \
                     --min-hostgroup 64 --min-parallelism 16 \
                     -oG "${pdir}/port_scan_results.txt" 2>/dev/null || _nmap_rc=$?
                 if (( _nmap_rc == 124 )); then

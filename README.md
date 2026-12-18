@@ -59,10 +59,10 @@ For each root domain, discovers subdomains through passive enumeration, historic
 | 1 | Passive subdomain enumeration | Subfaster, crt.name, GitHub-subdomains, AXFR |
 | 2 | Historical URL/subdomain discovery | Waymore (root domains only) |
 | 3 | Consolidate + DNSx resolution + HTTPx Round 1 | dnsx, httpx |
-| 4 | Custom wordlist generation + DNS brute force | CeWL, dnsx |
+| 4 | Bundled subdomain wordlist (+ optional CeWL word generation) + DNS brute force | dnsx, optional CeWL (`--with-cewl`) |
 | 4b | Subdomain permutation + resolution | dnsgen, dnsx |
 | 5 | Consolidate + DNSx delta resolution + HTTPx Round 2 | dnsx, httpx |
-| 6 | Web crawling + JavaScript analysis | Katana, SubDomainizer |
+| 6 | Web crawling + JavaScript analysis | Katana (+ optional SubDomainizer via `--with-subdomainizer`) |
 | 7 | Final consolidation + DNSx delta + HTTPx Round 3 | dnsx, httpx |
 
 Each domain gets its own output subdirectory: `phase1/example.com/`.
@@ -74,7 +74,7 @@ Discovers AWS, Azure, and GCP assets associated with the root domains. This phas
 | Stage | What Happens | Tool(s) |
 |-------|-------------|---------|
 | 1 | Cloud DNS record queries (CNAME/MX/NS/TXT) from canonical dataset | dnsx |
-| 2 | Brute force cloud storage buckets and services | Cloud_Enum |
+| 2 | Brute force cloud storage buckets and services (opt-in `--with-cloud-enum`: third-party providers, no rps cap) | Cloud_Enum |
 | 3 | Extract cloud assets from Phase 1 Katana data | filter_cloud_domains |
 | 4 | Consolidate all cloud assets | — |
 
@@ -217,21 +217,28 @@ Options:
   --skip-phase {1,2,3}      Skip specific phase(s) — value is validated
   --skip-cloud              Shorthand for --skip-phase 2
   --no-port-scan            Skip the port-scan stage inside Phase 3 (classification still runs)
+  --no-crawl                Skip Katana (and opt-in CeWL/SubDomainizer) web crawling
+  --no-bruteforce           Skip the dnsx wordlist brute-force stage
+  --with-cewl               Enable CeWL wordlist generation (OFF by default: CeWL has no rate limiter)
+  --with-subdomainizer      Enable SubDomainizer JS scanning (OFF by default: no rate limiter)
+  --with-cloud-enum         Enable cloud_enum bucket brute force (OFF by default: third-party targets, no rps cap)
+  --wordlist FILE           Wordlist for Stage 4 DNS brute force (default: bundled 5,000-word wordlists/subdomains.txt)
+  --dns-rate-limit N        Aggregate dnsx queries/second to public resolvers (default: 120; divided across workers)
+  --port-scan-rate N        naabu packets/second and nmap --max-rate (default: naabu 1000, nmap uncapped)
   --skip-permutation        Disable dnsgen permutation brute force (Stage 4b) for all domains
-                            (recommended for large multi-domain sweeps)
-  --threads N               Cloud_Enum thread count (default: 50). dnsx concurrency is
-                            transport-aware — see DNSX_THREADS_DOH / DNSX_THREADS_UDP
+  --threads N               Cloud_Enum thread count (default: 1; only used with --with-cloud-enum)
+                            dnsx concurrency is transport-aware — see DNSX_THREADS_DOH / DNSX_THREADS_UDP
   --parallel-hosts N        Hosts crawled in parallel per per-host tool (default: 5)
-  --parallel-domains N      Root domains processed in parallel in Phase 1 (default: 3)
+  --parallel-domains N      Root domains processed in parallel in Phase 1 (default: 1; HTTP budget is divided)
   --doh-proxy-threads N     Concurrent DoH requests the local proxy may have in flight
                             (default: 128). Size it to at least
                             parallel-domains × DNSX_THREADS_DOH — see "Scaling to many
                             root domains"
-  --rate-limit N            httpx requests/second (default: 100)
+  --rate-limit N            Target-facing HTTP requests/second for httpx and Katana
+                            (aggregate across parallel domain workers; default: 5)
   --httpx-threads N         httpx threads per process (default: 150, hard maximum 200).
-                            This — not --rate-limit — is what bounds probe throughput.
-                            Values above the maximum are clamped and reported, never
-                            honoured silently.
+                            Capped to the effective per-process rate so low rate limits
+                            do not burst; values above the maximum are clamped and reported.
   --cewl-max-hosts N        Max live hosts CeWL may crawl for the brute-force wordlist
                             (default: 300; 0 = unlimited)
   --crawl-max-hosts N       Max live hosts Katana/SubDomainizer may crawl
@@ -239,7 +246,7 @@ Options:
                             before it is capped, so the slots go to hosts that
                             serve content rather than to whichever hostname
                             sorted first — see "Crawl ranking" below.
-  --domain-timeout N        Per-domain wall-clock cap in seconds (default: 7200;
+  --domain-timeout N        Per-domain wall-clock cap in seconds (default: 14400;
                             0 = off). Being killed by it drops every later stage
                             for that domain, so set it well above expectation.
   --probe-reserved          ALSO HTTP-probe hosts whose only addresses are
@@ -252,7 +259,7 @@ Options:
   --cloud-enum-keywords KW Keywords for cloud_enum brute force (comma-sep, auto-derived from domains)
 ```
 
-> **Flag scope notes:** `--rate-limit` is the aggregate request budget against the targets and applies only to httpx (Waymore, Katana and the DNS tools use their own limits); `--threads` applies only to Cloud_Enum — dnsx concurrency is set by `DNSX_THREADS_DOH` / `DNSX_THREADS_UDP`.
+> **Flag scope notes:** `--rate-limit` is the target-facing HTTP request budget for httpx and Katana (divided across parallel domain workers; threads are capped to the per-process rate so low limits cannot burst). DNS resolution has a separate `--dns-rate-limit` budget because queries go to public resolvers, not to the target. Port scanning has its own `--port-scan-rate`/`NAABU_RATE` budget. CeWL, SubDomainizer and cloud_enum are opt-in (`--with-*`) because they cannot enforce an exact request rate.
 >
 > **`--proxy` scope:** when set, the proxy is applied **only** to the passive OSINT sources (crt.name, GitHub pre-flight + github-subdomains, subfaster, waymore). Target DNS resolution, HTTPX, and the Nmap/naabu port scan deliberately stay **direct** so scanning sees real IPs. `curl` and `waymore` route cleanly over SOCKS or HTTP; statically-linked Go tools (subfaster, github-subdomains) honor `HTTP(S)_PROXY` only for an `http://` proxy, so prefer an HTTP proxy URL for full coverage. Note `localhost` inside the container is the container itself — use `host.docker.internal` for a proxy running on the Docker host.
 >
@@ -358,7 +365,7 @@ docker run --rm -it \
 | `DOH_COOLDOWN` | `60` | Seconds a demoted endpoint stays out of rotation |
 | `DNSX_RETRY` | `2` | dnsx retry count for every resolution pass |
 | `DNSX_THREADS` | unset | Pins dnsx concurrency for BOTH transports, overriding the per-transport defaults below |
-| `DNSX_THREADS_DOH` | `64` | dnsx concurrency per invocation in `doh` mode |
+| `DNSX_THREADS_DOH` | `128` | dnsx concurrency per invocation in `doh` mode |
 | `DNSX_THREADS_UDP` | `100` | dnsx concurrency per invocation in `udp` mode |
 | `DNSX_QUERY_TIMEOUT` | `5` | dnsx per-query timeout in `udp` mode |
 | `DNSX_QUERY_TIMEOUT_DOH` | `15` | dnsx per-query timeout in `doh` mode. Must exceed the proxy's worst case (`DOH_PROXY_TIMEOUT` × number of endpoints), or dnsx abandons queries the proxy is still working on |
@@ -377,16 +384,16 @@ three shared resources need to be sized against each other.
 
 | Layer | Default | Aggregate effect |
 |-------|---------|------------------|
-| `--parallel-domains` | `3` | Phase 1 workers, each running a whole per-domain pipeline |
+| `--parallel-domains` | `1` | Phase 1 workers, each running a whole per-domain pipeline (the HTTP budget is divided across workers) |
 | `--parallel-hosts` | `5` | Hosts crawled in parallel *within* each worker — so up to `3 × 5 = 15` concurrent crawls |
 | `--httpx-threads` | `150` (max `200`) | httpx threads **per process**. The real throughput bound: throughput ≈ threads ÷ mean latency, so 50 threads against a corpus full of dead hosts measured 4.34 targets/s while the rate limit sat unused |
 | `HTTPX_TIMEOUT_MAX` / `HTTPX_SECONDS_PER_TARGET` | `3600`s / `1` | Wall-clock ceiling for an httpx round, scaled per target. httpx was the last stage with **no cap at all**: Phase 1 bounds it indirectly through the per-domain watchdog, but Phase 3's late probe runs with no watchdog above it, so an unbounded round there could hang the whole run. A killed round keeps what it flushed and is recorded as partial |
-| `--rate-limit` | `100`/s | **Aggregate** against the targets. Phase 1 divides it by the number of workers actually started, so 3 workers each use 33/s, not 100/s. Only binds once `--httpx-threads` is high enough to reach it |
+| `--rate-limit` | `5`/s | **Aggregate** target-facing HTTP budget for httpx and Katana, divided across workers actually started. httpx threads are capped to the per-process rate at low limits. DNS uses `--dns-rate-limit` (120/s default) |
 | `--cewl-max-hosts` / `--crawl-max-hosts` | `300` / `300` | How many live hosts the wordlist and crawl stages may touch per domain. Uncapped they are linear in the live-host count and outlast the domain budget. **Which** hosts they touch now matters as much as how many: the input is ranked before it is capped (see `crawl ranking` below), because a plain `head -n` over an alphabetically sorted live list spent a 300-host budget on `adm.*`/`adminauth.*` — 208 canonical-redirect stubs against 11 real pages |
 | `CRAWL_STAGE_TIMEOUT` | `1800`s | Wall-clock cap per crawl stage, independent of `--domain-timeout`. Raised from 1,200s: at that value a 28,993-hostname run was cut off with SubDomainizer only 63 hosts into its 300, and SubDomainizer was the best hostname source of the run (443 net-new names in those 63, ~22/min versus ~14/min for `github-subdomains`) |
 | `NAABU_TIMEOUT_MAX` / `NAABU_TOTAL_TIMEOUT_MAX` | `1200`s / `4×` that | Per-chunk and whole-sweep ceilings. naabu's cost is linear in the candidate count, so Phase 3 sweeps the candidate list **in chunks** sized to fit the per-run cap rather than truncating one big run: 6,501 candidates need ~6,800s at the defaults, against a 4,800s sweep budget — so a target that size sweeps in chunks and records the remainder rather than silently truncating |
 | `NMAP_TIMEOUT_MAX` / `NMAP_SECONDS_PER_HOST` | `3600`s / `30` | Wall-clock ceiling for the `nmap -sV` pass, which had **no timeout at all**. Matters most on the fallback path (naabu found nothing, so every candidate goes to `-sV`). A killed nmap keeps what it wrote and is recorded as partial |
-| `DNSX_THREADS_DOH` | `64` | dnsx threads *per worker*. All workers share one DoH proxy, so in-flight = `parallel-domains × 64` |
+| `DNSX_THREADS_DOH` | `128` | dnsx threads *per worker*. All workers share one DoH proxy, so in-flight = `parallel-domains × 128` |
 | `DOH_PROXY_THREADS` | `128` | Requests the proxy serves at once. Must be ≥ the in-flight figure above, or queries queue past `DNSX_QUERY_TIMEOUT_DOH` and get recorded as `timeout`. Startup now warns when `parallel-domains × DNSX_THREADS_DOH` exceeds it |
 
 Those four numbers are the ones that interact. If you raise
@@ -407,12 +414,12 @@ docker run --rm -it \
         --auto
 ```
 
-- `--parallel-domains 6` with `DNSX_THREADS_DOH=64` means 384 DNS queries in
+- `--parallel-domains 6` with `DNSX_THREADS_DOH=128` means 768 DNS queries in
   flight, so `--doh-proxy-threads 384` matches the pool to the load.
 - Watch `results/doh_proxy.log`: `dropped=0` and an error count near zero is
   what a correctly sized pool looks like. A growing `dropped` count means
   `DOH_PROXY_THREADS` is too low.
-- `--domain-timeout` (default `7200`) caps any single pathological domain so it
+- `--domain-timeout` (default `14400`) caps any single pathological domain so it
   cannot gate the pool; a 70-domain sweep will hit this on the largest targets
   and keep going. Note that being killed by it is the worst outcome short of a
   crash: the domain dies wherever it happened to be, so **every later stage for
@@ -450,8 +457,8 @@ Some tools can stall on misbehaving hosts. Each one has a configurable wall-cloc
 | `WAYMORE_TIMEOUT` | `600` | Waymore historical recon (per root domain) |
 | `GITHUB_SUBDOMAINS_TIMEOUT` | `600` | GitHub-subdomains code search (per root domain). Raised from 300s because it was killed while still yielding — 68 net-new hostnames, ~14/min |
 | `DNSGEN_TIMEOUT` | `120` | dnsgen permutation generation |
-| `DNSGEN_MAX_INPUT` | `500` | Max subdomains fed to dnsgen (resolved hosts prioritized; 0 disables). **Ordered against `DNSGEN_SKIP_THRESHOLD` below, and the lower one wins** — at the defaults any set large enough to trip this cap has already been skipped outright, so the cap only fires if you raise the skip threshold above it or set the skip to `0` |
-| `DNSGEN_SKIP_THRESHOLD` | `100` | Domains with more discovered subs than this skip dnsgen entirely (large targets: ~0 yield, hours of DNS; 0 disables) |
+| `DNSGEN_MAX_INPUT` | `200` | Max subdomains fed to dnsgen (resolved hosts prioritized; 0 disables the cap). Permutation runs for every domain by default; volume is bounded by this cap and the output byte cap |
+| `DNSGEN_SKIP_THRESHOLD` | `0` | Skip dnsgen when a domain has more discovered subs than this (0 = never skip; use `--skip-permutation` to disable outright) |
 | `DNSGEN_MAX_OUTPUT_BYTES` | `524288` | Hard cap on dnsgen permutation output size (512KB). This, not `DNSGEN_MAX_INPUT`, is what bounds a small domain: the explosion is per input (52 inputs produced 40,362 candidates in 1.2MB), so truncating the seed list cannot limit it. The previous 25MB ceiling never bound anything |
 
 | `NAABU_TIMEOUT` | `0` (derived) | Naabu fast port scan, per chunk. `0` derives the cap from the chunk's host count (`NAABU_TIMEOUT_BASE + hosts × NAABU_SECONDS_PER_HOST`, max `NAABU_TIMEOUT_MAX`); any positive value pins it |
@@ -461,7 +468,8 @@ Some tools can stall on misbehaving hosts. Each one has a configurable wall-cloc
 | `NAABU_TOP_PORTS` | `100` | Naabu top-N ports to scan. The dominant term in both the sweep's cost and its exposure: at 1,000 ports a 6,501-host sweep is ~6.5M SYNs (~1.8h of continuous SYN from one IP); at 100 it is ~650k (~11 min). Top-100 covers essentially every service that matters for recon |
 | `CYMRU_WHOIS_ATTEMPTS` | `3` | Retries of the `whois.cymru.com:43` ASN lookup before falling back to the DNS service |
 | `CYMRU_WHOIS_TIMEOUT` | `60` | Wall-clock cap on each `whois.cymru.com:43` bulk attempt |
-| `NAABU_RATE` | `1000` | Naabu packets/sec cap (noise/IPS throttle) |
+| `NAABU_RATE` | `1000` | Naabu packets/sec cap (noise/IPS throttle); lower with `--port-scan-rate` |
+| `NMAP_MAX_RATE` | `0` (unset) | Optional nmap `--max-rate`; set via `--port-scan-rate` |
 | `NAABU_RETRIES` | `2` | Naabu SYN retransmit count |
 | `NMAP_INCLUDE_CLOUD` | `0` | Whether cloud-classified IPs are port-scanned. Off by default: on a real run every host answering on more than 5 ports was a Google Cloud address, and they contributed 226 of the 247 ports found — GCP front-end artefacts that dominated the sweep and filled the `-sV` port union. Dropping cloud halves the candidate list; it does NOT reduce the HTTP surface (httpx results are unchanged). Set to `1` when the target self-hosts on cloud VMs |
 | `NMAP_MIN_PORT_HOSTS` | `1` | How many hosts a port must have been seen open on before `-sV` spends time on it. The `-sV` port list is global, so a port seen on one odd host gets probed across the whole estate. Well-known ports (`<1024`) bypass the floor. Lowered from `2` because the floor was deleting real findings: naabu found `:8080` open on exactly one host, the floor kept 8080 out of the `-sV` union, and the one non-standard service the sweep discovered was the one port nmap was never pointed at. The noise argument for the floor was written when `NAABU_TOP_PORTS` was 1,000; at top-100 the union is bounded regardless. Ports the floor and the top-N cap exclude are now listed in `phase3/nmap_ports_excluded.txt` rather than dropped silently |
@@ -563,6 +571,8 @@ results/
     ├── httpx_metadata.tsv                 # Per-host HTTPX metadata (companion to canonical_dns.tsv)
     ├── canonical_dns.tsv                  # Canonical hostname→DNS dataset
     ├── final_waymore_urls.txt             # All historical URLs from Waymore
+    ├── final_discovered_urls.txt          # In-scope URLs discovered by Katana
+    ├── final_javascript_assets.txt         # In-scope JS assets from Katana/SubDomainizer
     ├── final_cloud_assets.txt             # Every cloud asset
     ├── final_asn_list.txt                 # All ASNs
     ├── final_asn_summary.txt             # ASNs sorted by occurrence count
@@ -589,7 +599,9 @@ Key files:
 - **`final_ip_classification.tsv`** — Deterministic IP classification with CDN/cloud/dedicated/unknown labels, associated hostnames, root domains, ASN, and ASN org.
 - **`final_nmap_candidates.txt`** — IPs that were actually port-scanned (excludes CDN IPs, and cloud IPs by default — see `NMAP_INCLUDE_CLOUD`).
 - **`final_httpx_metadata.json`** — Full HTTPx output with CDN detection, tech fingerprinting, web server, and content length for every live host. Consolidated across **all** probe rounds, not just the last.
-- **`final_waymore_urls.txt`** — All historical URLs discovered by Waymore across all root domains.
+- **`final_waymore_urls.txt`** — All historical URLs discovered by Waymore across all root domains, filtered to in-scope hosts.
+- **`final_discovered_urls.txt`** — In-scope URLs discovered by Katana across all roots (filtered to `ROOT_DOMAINS_FILE` hosts; feeds triage URL/param mining).
+- **`final_javascript_assets.txt`** — In-scope JavaScript asset URLs from Katana and SubDomainizer (feeds triage's JS secret scan).
 - **`final_takeover_candidates.txt`** — Subdomain-takeover candidates. One row per `cname_only` host (a host whose only DNS answer is a CNAME), with the CNAME target and a verdict:
 
   | verdict | meaning |
@@ -892,7 +904,7 @@ matrix with per-arch artifact names) rather than switching the runner back.
   - For full control, pass your own list via `--resolvers FILE|URL` (custom lists are health-checked first; an all-dead list falls back to the system resolver). `--dns-mode udp` pins the old behaviour.
 - **cloud_enum and DoH.** cloud_enum cannot read a `HOST:PORT` resolver, so in DoH mode it previously fell back to the system resolver and resolved bucket names through a different DNS view than the rest of the run. The proxy now also listens on `127.0.0.1:53` (`DOH_PROXY_EXTRA_PORT`), and cloud_enum is handed that, so its checks use the same transport as everything else. If the extra bind is unavailable the log says so and the old fallback applies.
 
-- **Rate limiting matters.** If httpx is getting timeouts or empty results, lower `--rate-limit` (e.g., 50 or 25) — note this flag affects httpx only.
+- **Rate limiting matters.** `--rate-limit` is the target-facing HTTP budget for httpx and Katana (default 5/s; divided across parallel domain workers). DNS uses `--dns-rate-limit` (default 120/s) because resolvers are not the target. Port scanning uses `--port-scan-rate` (default naabu 1000 pps; nmap uncapped) — or `--no-port-scan` where scanning is not permitted. If httpx gets timeouts, lower `--rate-limit`.
 - **ASN occurrence matters.** In `final_asn_summary.txt`, ASNs with fewer IPs are more interesting — they may represent niche hosting or forgotten infrastructure.
 - **Cloud enum keywords.** By default, the base name of each root domain is used as a keyword. Use `--cloud-enum-keywords` to add extra keywords.
 - **Check canonical_dns.tsv.** The canonical DNS dataset tracks every hostname, its resolution status, and which tools discovered it. Useful for debugging and understanding coverage gaps.

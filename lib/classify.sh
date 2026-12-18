@@ -126,6 +126,7 @@ _cymru_dns_lookup() {
     cat "${work}.names" | timeout "$cap" dnsx \
         -silent -txt -json -retry "${DNSX_RETRY}" \
         -r "$rfile" -timeout "$qtimeout" -t "$(_dnsx_threads)" \
+        -rl "$(_dnsx_rate_limit)" \
         2>/dev/null > "${work}.json" || true
 
     jq -r '(.host | sub("[.]$"; "")) as $h | (.txt // [])[] | [$h, .] | @tsv' \
@@ -150,6 +151,7 @@ _cymru_dns_lookup() {
     cat "${work}.asn_names" | timeout "$cap" dnsx \
         -silent -txt -json -retry "${DNSX_RETRY}" \
         -r "$rfile" -timeout "$qtimeout" -t "$(_dnsx_threads)" \
+        -rl "$(_dnsx_rate_limit)" \
         2>/dev/null > "${work}.asn_json" || true
 
     jq -r '(.host | sub("[.]$"; "")) as $h | (.txt // [])[] | [$h, .] | @tsv' \
