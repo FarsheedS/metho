@@ -392,7 +392,7 @@ three shared resources need to be sized against each other.
 | `--cewl-max-hosts` / `--crawl-max-hosts` | `300` / `300` | How many live hosts the wordlist and crawl stages may touch per domain. Uncapped they are linear in the live-host count and outlast the domain budget. **Which** hosts they touch now matters as much as how many: the input is ranked before it is capped (see `crawl ranking` below), because a plain `head -n` over an alphabetically sorted live list spent a 300-host budget on `adm.*`/`adminauth.*` — 208 canonical-redirect stubs against 11 real pages |
 | `CRAWL_STAGE_TIMEOUT` | `1800`s | Wall-clock cap per crawl stage, independent of `--domain-timeout`. Raised from 1,200s: at that value a 28,993-hostname run was cut off with SubDomainizer only 63 hosts into its 300, and SubDomainizer was the best hostname source of the run (443 net-new names in those 63, ~22/min versus ~14/min for `github-subdomains`) |
 | `NAABU_TIMEOUT_MAX` / `NAABU_TOTAL_TIMEOUT_MAX` | `1200`s / `4×` that | Per-chunk and whole-sweep ceilings. naabu's cost is linear in the candidate count, so Phase 3 sweeps the candidate list **in chunks** sized to fit the per-run cap rather than truncating one big run: 6,501 candidates need ~6,800s at the defaults, against a 4,800s sweep budget — so a target that size sweeps in chunks and records the remainder rather than silently truncating |
-| `NMAP_TIMEOUT_MAX` / `NMAP_SECONDS_PER_HOST` | `3600`s / `30` | Wall-clock ceiling for the `nmap -sV` pass, which had **no timeout at all**. Matters most on the fallback path (naabu found nothing, so every candidate goes to `-sV`). A killed nmap keeps what it wrote and is recorded as partial |
+| `NMAP_TIMEOUT_MAX` / `NMAP_SECONDS_PER_HOST` | `7200`s / `90` | Wall-clock ceiling for the `nmap -sV` pass, which had **no timeout at all**. Matters most on the fallback path (naabu found nothing, so every candidate goes to `-sV`). A killed nmap keeps what it wrote and is recorded as partial |
 | `DNSX_THREADS_DOH` | `128` | dnsx threads *per worker*. All workers share one DoH proxy, so in-flight = `parallel-domains × 128` |
 | `DOH_PROXY_THREADS` | `128` | Requests the proxy serves at once. Must be ≥ the in-flight figure above, or queries queue past `DNSX_QUERY_TIMEOUT_DOH` and get recorded as `timeout`. Startup now warns when `parallel-domains × DNSX_THREADS_DOH` exceeds it |
 
@@ -473,7 +473,7 @@ Some tools can stall on misbehaving hosts. Each one has a configurable wall-cloc
 | `NAABU_RETRIES` | `2` | Naabu SYN retransmit count |
 | `NMAP_INCLUDE_CLOUD` | `0` | Whether cloud-classified IPs are port-scanned. Off by default: on a real run every host answering on more than 5 ports was a Google Cloud address, and they contributed 226 of the 247 ports found — GCP front-end artefacts that dominated the sweep and filled the `-sV` port union. Dropping cloud halves the candidate list; it does NOT reduce the HTTP surface (httpx results are unchanged). Set to `1` when the target self-hosts on cloud VMs |
 | `NMAP_MIN_PORT_HOSTS` | `1` | How many hosts a port must have been seen open on before `-sV` spends time on it. The `-sV` port list is global, so a port seen on one odd host gets probed across the whole estate. Well-known ports (`<1024`) bypass the floor. Lowered from `2` because the floor was deleting real findings: naabu found `:8080` open on exactly one host, the floor kept 8080 out of the `-sV` union, and the one non-standard service the sweep discovered was the one port nmap was never pointed at. The noise argument for the floor was written when `NAABU_TOP_PORTS` was 1,000; at top-100 the union is bounded regardless. Ports the floor and the top-N cap exclude are now listed in `phase3/nmap_ports_excluded.txt` rather than dropped silently |
-| `NMAP_TIMEOUT_MAX` / `NMAP_SECONDS_PER_HOST` | `3600`s / `30` | Wall-clock ceiling for the `nmap -sV` pass, scaled per host |
+| `NMAP_TIMEOUT_MAX` / `NMAP_SECONDS_PER_HOST` | `7200`s / `90` | Wall-clock ceiling for the `nmap -sV` pass, scaled per host |
 | `NMAP_TOP_PORTS` | `100` | Cap on how many ports `-sV` service-detects (see `--nmap-top-ports`) |
 | `METHO_PROBE_RESERVED` | `0` | Whether `bogon` hosts (every address reserved/private) are HTTP-probed. Off by default: on a network that does not route into that space each costs an httpx timeout, and the address may reach something unrelated to the target. On a real run 549 hosts were in this bucket and **2 were live** — internal OpenSearch clusters answering 200 from `100.64.x`. HTTP only: `bogon` hosts are never port-scanned either way |
 
@@ -571,8 +571,8 @@ results/
     ├── httpx_metadata.tsv                 # Per-host HTTPX metadata (companion to canonical_dns.tsv)
     ├── canonical_dns.tsv                  # Canonical hostname→DNS dataset
     ├── final_waymore_urls.txt             # All historical URLs from Waymore
-    ├── final_discovered_urls.txt          # In-scope URLs discovered by Katana
-    ├── final_javascript_assets.txt         # In-scope JS assets from Katana/SubDomainizer
+    ├── final_discovered_urls.txt          # All URLs crawled by Katana, across all root domains
+    ├── final_javascript_assets.txt        # All JS file URLs from Katana/SubDomainizer, across all root domains
     ├── final_cloud_assets.txt             # Every cloud asset
     ├── final_asn_list.txt                 # All ASNs
     ├── final_asn_summary.txt             # ASNs sorted by occurrence count
@@ -599,9 +599,8 @@ Key files:
 - **`final_ip_classification.tsv`** — Deterministic IP classification with CDN/cloud/dedicated/unknown labels, associated hostnames, root domains, ASN, and ASN org.
 - **`final_nmap_candidates.txt`** — IPs that were actually port-scanned (excludes CDN IPs, and cloud IPs by default — see `NMAP_INCLUDE_CLOUD`).
 - **`final_httpx_metadata.json`** — Full HTTPx output with CDN detection, tech fingerprinting, web server, and content length for every live host. Consolidated across **all** probe rounds, not just the last.
-- **`final_waymore_urls.txt`** — All historical URLs discovered by Waymore across all root domains, filtered to in-scope hosts.
-- **`final_discovered_urls.txt`** — In-scope URLs discovered by Katana across all roots (filtered to `ROOT_DOMAINS_FILE` hosts; feeds triage URL/param mining).
-- **`final_javascript_assets.txt`** — In-scope JavaScript asset URLs from Katana and SubDomainizer (feeds triage's JS secret scan).
+- **`final_waymore_urls.txt`** — All historical URLs discovered by Waymore across all root domains.
+- **`final_discovered_urls.txt`** / **`final_javascript_assets.txt`** — Every URL, and every JS file URL (Katana + SubDomainizer), crawled in Phase 1, merged across all root domains (open filter — no host scope drop, for max coverage). Previously these only existed per-root under `phase1/<root>/katana/`, absent from both `final/` and `RECON_SUMMARY.txt` despite being real, complete crawl data. Feed `final_javascript_assets.txt` to a secret scanner and `final_discovered_urls.txt` to endpoint/param mining.
 - **`final_takeover_candidates.txt`** — Subdomain-takeover candidates. One row per `cname_only` host (a host whose only DNS answer is a CNAME), with the CNAME target and a verdict:
 
   | verdict | meaning |

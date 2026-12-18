@@ -143,12 +143,14 @@ run_consolidation() {
     local waymore_total=0
     [[ -s "${fdir}/final_waymore_urls.txt" ]] && waymore_total=$(wc -l < "${fdir}/final_waymore_urls.txt")
 
-    # ── Crawled URLs and JavaScript assets ──────────────────────────────────
-    # Triage (skim.py, brute_prep.py, js_secrets.sh) consumes these two files.
-    # They were produced by an earlier version and dropped in the consolidation
-    # refactor, which silently disabled JS secret scanning and crawled-URL
-    # mining. Aggregate from this run's scoped roots and filter to in-scope
-    # hosts so third-party/127.0.0.1 snippets never enter the deliverables.
+    # ── Katana Crawl Output (discovered URLs + JS assets) ───────────────────
+    # Phase 1's katana crawl writes these per-root under phase1/<root>/katana/,
+    # and nothing copied them into final/ — real data (244K+359K lines of
+    # crawled URLs, 447 JS assets across both roots on the 2026-09-29 run)
+    # sitting only in a phase-scoped directory. Triage (skim.py, brute_prep.py,
+    # js_secrets.sh) consumes these two files. Aggregate from this run's scoped
+    # roots (Katana + SubDomainizer JS) and apply the open URL filter (passes all
+    # http(s) URLs — no host scope drop, for max coverage).
     local -a _url_srcs=() _js_srcs=()
     for _d in "${_p1_dirs[@]}"; do
         _url_srcs+=("${_d%/}/katana/discovered_urls.txt")
@@ -288,8 +290,8 @@ FILES CREATED IN final/:
 - httpx_metadata.tsv              (per-host HTTPX metadata companion to canonical_dns.tsv)
 - canonical_dns.tsv               (canonical hostname→DNS dataset)
 - final_waymore_urls.txt          (historical URLs from Waymore)
-- final_discovered_urls.txt       (in-scope URLs discovered by Katana)
-- final_javascript_assets.txt     (in-scope JavaScript assets from Katana/SubDomainizer)
+- final_discovered_urls.txt       (all URLs crawled by Katana — content discovery, param/endpoint mining)
+- final_javascript_assets.txt     (all JS file URLs from Katana/SubDomainizer — secret scanning, endpoint mining)
 - final_cloud_assets.txt         (cloud assets)
 - final_asn_list.txt             (ASN numbers)
 - final_asn_summary.txt          (ASNs sorted by IP count)
