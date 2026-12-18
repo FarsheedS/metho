@@ -915,10 +915,9 @@ SKIP_PHASES=()
 THREADS="${THREADS:-1}"
 # --rate-limit is the TARGET-FACING HTTP request budget (requests/second).
 # It bounds httpx and Katana; Phase 1 divides it across active domain workers so
-# the aggregate stays within budget. Default 5/s keeps an unconfigured run inside
-# typical VDP limits such as "no more than 5 requests/second per service".
-# Raise it deliberately only when the program's rules allow it.
-RATE_LIMIT="${RATE_LIMIT:-5}"
+# the aggregate stays within budget. Default 100/s (original open setting);
+# pass --rate-limit 5 for programs that cap automated tools at 5/s.
+RATE_LIMIT="${RATE_LIMIT:-100}"
 # DNS resolution is a different budget: dnsx queries go to public resolvers, not
 # to the target's web services. Pinning it to the HTTP budget (5 q/s) made a
 # 29k-hostname resolution pass take hours and tripped the wall-clock caps. This
@@ -927,12 +926,11 @@ RATE_LIMIT="${RATE_LIMIT:-5}"
 DNSX_RATE_LIMIT="${DNSX_RATE_LIMIT:-120}"
 # Opt-in switches for stages that cannot enforce an exact request rate:
 # CeWL (no delay/rate option), SubDomainizer (no rate option), cloud_enum
-# (thread-count only, and it targets third-party cloud providers). They are
-# OFF by default so the default pipeline honours --rate-limit. Enable each one
-# explicitly only where the program permits it.
-CEWL_ENABLED="${CEWL_ENABLED:-false}"
-SUBDOMAINIZER_ENABLED="${SUBDOMAINIZER_ENABLED:-false}"
-CLOUD_ENUM_ENABLED="${CLOUD_ENUM_ENABLED:-false}"
+# Open/coverage-first: CeWL, SubDomainizer and cloud_enum run by default (as
+# before the VDP-safe branch). Disable per-run where a program forbids them.
+CEWL_ENABLED="${CEWL_ENABLED:-true}"
+SUBDOMAINIZER_ENABLED="${SUBDOMAINIZER_ENABLED:-true}"
+CLOUD_ENUM_ENABLED="${CLOUD_ENUM_ENABLED:-true}"
 # Stage switches for reducing active surface. --no-crawl disables Katana (and
 # the opt-in crawlers); --no-bruteforce disables the DNS wordlist sweep.
 CRAWL_ENABLED="${CRAWL_ENABLED:-true}"
@@ -1003,7 +1001,7 @@ PARALLEL_HOSTS="${PARALLEL_HOSTS:-5}"
 # gets its own canonical_dns.tsv and httpx_metadata.tsv; after all complete,
 # merge_per_domain_dns combines them into the global TSV. I/O-bound workloads
 # (DNS, HTTP) tolerate higher concurrency than CPU-bound ones.
-PARALLEL_DOMAINS="${PARALLEL_DOMAINS:-1}"
+PARALLEL_DOMAINS="${PARALLEL_DOMAINS:-3}"
 # How many hosts the wordlist-building and crawl stages may touch per domain
 # (CeWL at Stage 4a; Katana and SubDomainizer at Stage 6).
 #
