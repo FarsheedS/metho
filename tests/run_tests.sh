@@ -187,6 +187,20 @@ DNS_MODE="doh"; DNSX_THREADS=""; t "doh dnsx threads default" "128"  "$(_dnsx_th
 DNS_MODE="doh"; DNSX_THREADS="7"; t "explicit dnsx threads wins" "7" "$(_dnsx_threads)"
 DNS_MODE="$_DNS_MODE_SAVE2"; DNSX_THREADS="$_DNSX_T_SAVE"
 
+# ── _doh_proxy_threads_default: size the proxy pool to the in-flight demand ──
+# Regression: the fixed 128 default starved a 3-domain run (3 × 128 = 384
+# in-flight), so surplus queries timed out and a 5000-word brute force hit its
+# 1000s cap with 0 results. Default must be >= demand with headroom.
+_PD_SAVE="$PARALLEL_DOMAINS"; _DX_SAVE="${DNSX_THREADS:-}"; _DOH_SAVE="${DNSX_THREADS_DOH:-}"
+_PAR_SAVE="$PARALLEL_DOMAINS"
+PARALLEL_DOMAINS=3; DNSX_THREADS=""; DNSX_THREADS_DOH="128"
+t "doh proxy default covers 3-domain in-flight demand" "576" "$(_doh_proxy_threads_default)"
+PARALLEL_DOMAINS=1; DNSX_THREADS=""; DNSX_THREADS_DOH="128"
+t "doh proxy default floors at 128 for a single domain" "192" "$(_doh_proxy_threads_default)"
+PARALLEL_DOMAINS=4; DNSX_THREADS="64"
+t "doh proxy default honours an explicit dnsx thread count" "384" "$(_doh_proxy_threads_default)"
+PARALLEL_DOMAINS="$_PAR_SAVE"; DNSX_THREADS="$_DX_SAVE"; DNSX_THREADS_DOH="$_DOH_SAVE"
+
 # ── _dnsx_scaled_cap: floor for small batches, throughput-scaled for large ──
 # Regression for the "DNSx runs over and over" audit finding: a fixed 600s cap
 # could not finish ~25K hosts at DoH's ~16 q/s, leaving the pile for the next

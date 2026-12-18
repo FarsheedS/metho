@@ -142,6 +142,21 @@ load_resolvers() {
 # failed or interrupted run does not leave it holding a UDP port.
 DOH_PROXY_PID=""
 DOH_PROXY_PORT=""
+# Default proxy worker count. The proxy must serve every in-flight dnsx query
+# (parallel-domains × dnsx threads). With the old fixed default (128) a
+# 3-domain run (3 × 128 = 384 in-flight) starved the pool: surplus queries
+# queued past dnsx's timeout, were recorded as 'timeout', and a 5000-word brute
+# force hit its 1000s cap with zero results. Size the default to match the
+# demand (with headroom) unless the operator pinned --doh-proxy-threads.
+_doh_proxy_threads_default() {
+    local _workers="${PARALLEL_DOMAINS:-3}"
+    local _each="${DNSX_THREADS:-${DNSX_THREADS_DOH:-128}}"
+    local _need=$(( _workers * _each ))
+    # headroom for httpx/cloud_enum/other consumers sharing the proxy
+    _need=$(( _need + _need / 2 ))
+    (( _need < 128 )) && _need=128
+    echo "$_need"
+}
 
 # The DoH proxy also listens on this bare-IP UDP port, so consumers that cannot
 # use an ephemeral HOST:PORT resolver (cloud_enum's dnspython dials UDP/53 with
@@ -962,6 +977,12 @@ HTTPX_THREADS="${HTTPX_THREADS:-150}"
 # 1s/target is a deliberate over-estimate of a stage that measured 0.23s/target
 # at 50 threads (and so ~0.077s at the current 150); the cap exists to bound a
 # hang, not to shape normal running, and must not truncate a legitimate round.
+# It is a FLOOR, not the whole story: a host that times out costs up to
+# HTTPX_TIMEOUT_DOH (25s) per request plus retries before httpx moves on, so a
+# few dead/slow hosts can legitimately take far longer than 60s + 1s/target
+# (a real run killed a 3-target round at its 63s cap because all 3 timed out).
+# _httpx_probe_cap adds headroom for that worst case (threads × per-request
+# timeout, rounded up) so the cap only fires on a real hang.
 HTTPX_TIMEOUT_BASE="${HTTPX_TIMEOUT_BASE:-60}"
 HTTPX_SECONDS_PER_TARGET="${HTTPX_SECONDS_PER_TARGET:-1}"
 HTTPX_TIMEOUT_MAX="${HTTPX_TIMEOUT_MAX:-3600}"
@@ -1002,6 +1023,10 @@ PARALLEL_HOSTS="${PARALLEL_HOSTS:-5}"
 # merge_per_domain_dns combines them into the global TSV. I/O-bound workloads
 # (DNS, HTTP) tolerate higher concurrency than CPU-bound ones.
 PARALLEL_DOMAINS="${PARALLEL_DOMAINS:-3}"
+# DoH proxy worker pool default: sized to the in-flight dnsx demand
+# (parallel-domains × dnsx threads, +50% headroom) instead of a fixed 128 that
+# starved 3-domain runs. --doh-proxy-threads or the env var wins if set.
+DOH_PROXY_THREADS="${DOH_PROXY_THREADS:-$(_doh_proxy_threads_default)}"
 # How many hosts the wordlist-building and crawl stages may touch per domain
 # (CeWL at Stage 4a; Katana and SubDomainizer at Stage 6).
 #
@@ -1964,10 +1989,19 @@ httpx_probe() {
 
     # Bound the round. See HTTPX_TIMEOUT_MAX for why this did not exist before:
     # Phase 3's late probe has no watchdog above it, so an unbounded httpx there
-    # could hang the whole run.
-    local _probe_cap _httpx_rc=0
+    # could hang the whole run. Also add headroom for the slowest legitimate
+    # case: every target timing out costs up to per-request timeout (+retries)
+    # each, spread over the thread pool. Without it a small round of dead hosts
+    # (3 targets, 25s timeout each) was killed at the 63s formula cap.
+    local _probe_cap _httpx_rc=0 _timeout_floor
     _probe_cap=$(_scaled_scan_cap "$target_count" "${HTTPX_TIMEOUT_BASE:-60}" \
         "${HTTPX_SECONDS_PER_TARGET:-1}" "${HTTPX_TIMEOUT_MAX:-3600}")
+    # worst-case wall time for all targets to time out: ceil(targets/threads)
+    # × per-request timeout × (1 + retries), in 1s units, capped so a huge
+    # target count does not inflate the cap beyond HTTPX_TIMEOUT_MAX.
+    _timeout_floor=$(( (target_count + _httpx_threads - 1) / _httpx_threads * _httpx_timeout * 3 ))
+    (( _timeout_floor > _probe_cap )) && _probe_cap=$_timeout_floor
+    (( _probe_cap > ${HTTPX_TIMEOUT_MAX:-3600} )) && _probe_cap="${HTTPX_TIMEOUT_MAX:-3600}"
 
     cat "$input_file" | timeout "$_probe_cap" httpx \
         ${_httpx_resolver_args[@]+"${_httpx_resolver_args[@]}"} \
