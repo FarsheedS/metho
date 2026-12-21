@@ -699,8 +699,8 @@ the DNS sweep overlap. When both finish, `_stage4_cewl_finalize` merges the
 CeWL words into `custom_wordlist.txt` and brute-forces only the words CeWL added
 beyond the base list, so no word is resolved twice and coverage is unchanged.
 Stale CeWL artifacts from an earlier run in a reused output directory are
-removed before the stage starts, the wordlist file is replaced atomically (and
-is empty if the build pipeline fails), and CeWL is skipped when DNS is judged dead (`_dns_dead`)
+removed before the stage starts, the wordlist file is replaced atomically only on
+a successful build (a failed build's output is removed/ignored), and CeWL is skipped when DNS is judged dead (`_dns_dead`)
 because its words could only feed the skipped brute-force pass. The main and
 incremental dnsx passes each get their own `BRUTEFORCE_TIMEOUT` / scaled cap, so
 worst-case Stage 4 wall-clock is the sum of the two windows (the incremental

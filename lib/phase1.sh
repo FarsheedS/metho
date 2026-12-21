@@ -84,6 +84,12 @@ run_phase1() {
     _process_domain_wrapper() {
         local _d="$1" _phase="${2:-all}" _cap="${DOMAIN_TIMEOUT:-7200}"
         local _saved_cwd="$PWD"
+        # A worker subshell inherits the main shell's EXIT trap text (e.g. the
+        # DoH proxy stop trap) via `trap -p EXIT`, even though it would not run
+        # it itself. Stage 4 chains a worker-local EXIT trap; without clearing
+        # the inherited one here, an abnormal worker exit would evaluate
+        # `_doh_proxy_stop` inside the worker and kill the shared proxy.
+        trap - EXIT
         if [[ "$_cap" -le 0 ]]; then
             # Subshell: process_domain cd's into the domain directory and must not
             # move the caller (the active-worker loop lists its queue by a path).
@@ -500,10 +506,30 @@ _stage4_cewl_one_host() {
 # PID slot (each domain worker is its own shell process) so the trap does not
 # depend on local-variable scope.
 _METHO_STAGE4_CEWL_PID=""
+_METHO_STAGE4_PREV_EXIT_CMD=""
+# Recover the command text from a `trap -p EXIT` line (for chaining a
+# pre-existing EXIT trap on abnormal worker exit).
+_stage4_extract_trap_cmd() { # <trap -p output>
+    local raw="${1:-}" rest cmd
+    [[ "$raw" == "trap -- "* ]] || return 0
+    rest="${raw#trap -- }"
+    [[ "$rest" == *" EXIT" ]] || return 0
+    rest="${rest% EXIT}"
+    if eval "set -- $rest" 2>/dev/null; then
+        cmd="${1:-}"
+        [[ -n "$cmd" ]] && printf '%s\n' "$cmd"
+    fi
+    return 0
+}
 _stage4_cewl_exit_cleanup() {
     if [[ -n "${_METHO_STAGE4_CEWL_PID:-}" ]]; then
         _metho_kill_tree_escalate "$_METHO_STAGE4_CEWL_PID" 2 2>/dev/null || true
         _METHO_STAGE4_CEWL_PID=""
+    fi
+    if [[ -n "${_METHO_STAGE4_PREV_EXIT_CMD:-}" ]]; then
+        local _prev="${_METHO_STAGE4_PREV_EXIT_CMD}"
+        _METHO_STAGE4_PREV_EXIT_CMD=""
+        eval "$_prev" 2>/dev/null || true
     fi
 }
 _stage4_cewl_on_signal() {
@@ -636,6 +662,10 @@ _stage4_brute_force() { # <domain> <dns_dead>
             _cewl_bg_pid=$!
             _METHO_STAGE4_CEWL_PID="$_cewl_bg_pid"
             _cewl_prev_exit_trap=$(trap -p EXIT 2>/dev/null || true)
+            _METHO_STAGE4_PREV_EXIT_CMD=""
+            if [[ -n "$_cewl_prev_exit_trap" ]]; then
+                _METHO_STAGE4_PREV_EXIT_CMD=$(_stage4_extract_trap_cmd "$_cewl_prev_exit_trap" || true)
+            fi
             trap '_stage4_cewl_exit_cleanup' EXIT
             trap '_stage4_cewl_on_signal' TERM INT HUP
         fi
@@ -773,6 +803,7 @@ WORDBASE
         wait "$_cewl_bg_pid" 2>/dev/null || _cewl_rc=$?
         _cewl_bg_pid=""
         _METHO_STAGE4_CEWL_PID=""
+        _METHO_STAGE4_PREV_EXIT_CMD=""
         trap - TERM INT HUP
         if [[ -n "${_cewl_prev_exit_trap:-}" ]]; then
             eval "$_cewl_prev_exit_trap" 2>/dev/null || trap - EXIT

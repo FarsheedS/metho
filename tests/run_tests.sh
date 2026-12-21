@@ -1919,6 +1919,35 @@ t "stage4: failed CeWL build leaves no stale wordlist" "0" \
 t "stage4: failed CeWL build does not merge stale words" "0" \
     "$(_count_in "${_S4}/dom2/wordlists/custom_wordlist.txt" '^staleonly$')"
 
+# A build that exits 0 without writing must still leave no stale wordlist:
+# this pins the pre-stage rm (the nonzero-rc path above also removes it).
+mkdir -p "${_S4}/dom2b/wordlists"
+printf 'staleonly\n' > "${_S4}/dom2b/wordlists/cewl_wordlist.txt"
+printf 'http://h.br.test\n' > "${_S4}/dom2b/live_subdomains_round1.txt"
+{
+    printf 'hostname\tcdn\ttechnologies\twebserver\tcontent_length\tstatus_code\ttitle\turl\n'
+    printf 'h.br.test\t\thtml\tnginx\t100\t200\t-\thttp://h.br.test\n'
+} > "${_S4}/dom2b/httpx_metadata.tsv"
+(
+    cd "${_S4}/dom2b" || exit 1
+    export PATH="${_S4}/bin:${PATH}"
+    export EVENTS="${_S4}/events2b.log"
+    export FAKE_BRUTE_WORDS=""
+    export SUBDOMAIN_WORDLIST="${_S4}/base.txt"
+    export RESOLVERS_FILE="${_S4}/resolvers.txt"
+    export OUTPUT_DIR="${_S4}"
+    export CANONICAL_DNS_TSV="${_S4}/canonical.tsv"
+    export CRAWL_ENABLED=true CEWL_ENABLED=true BRUTEFORCE_ENABLED=true
+    export CRAWL_SKIP_4XX=1 PARALLEL_HOSTS=2 DNS_MODE=udp
+    export DNSX_RATE_LIMIT=1200 DNSX_TIMEOUT=60
+    _stage4_cewl_build() { return 0; }
+    _stage4_brute_force "br.test" 0 > "${_S4}/run2b.log" 2>&1
+) || true
+t "stage4: pre-stage cleanup removes a stale wordlist even when the build is a no-op" "0" \
+    "$([[ -e "${_S4}/dom2b/wordlists/cewl_wordlist.txt" ]] && echo 1 || echo 0)"
+t "stage4: no-op build does not merge stale words" "0" \
+    "$(_count_in "${_S4}/dom2b/wordlists/custom_wordlist.txt" '^staleonly$')"
+
 # Early shell exit after spawning CeWL (unexpected error under set -e): the
 # EXIT trap must stop the background crawl instead of leaving it running.
 mkdir -p "${_S4}/dom3"
@@ -1942,6 +1971,8 @@ _s4_early_rc=0
     export CRAWL_ENABLED=true CEWL_ENABLED=true BRUTEFORCE_ENABLED=true
     export CRAWL_SKIP_4XX=1 PARALLEL_HOSTS=2 DNS_MODE=udp
     export DNSX_RATE_LIMIT=1200 DNSX_TIMEOUT=60
+    export EXIT_CHAIN_FILE="${_S4}/exit-chain.txt"
+    trap 'echo chained >> "$EXIT_CHAIN_FILE"' EXIT
     _dnsx_brute_pass() {
         local _i
         for _i in $(seq 1 50); do
@@ -1953,6 +1984,10 @@ _s4_early_rc=0
     _stage4_brute_force "br.test" 0 > "${_S4}/run3.log" 2>&1
 ) || _s4_early_rc=$?
 _s4_cewl_pid="$(cat "${_S4}/cewl3.pid" 2>/dev/null || true)"
+t "stage4: early-exit test observed the background CeWL PID" "1" \
+    "$([[ "$_s4_cewl_pid" =~ ^[0-9]+$ ]] && echo 1 || echo 0)"
+t "stage4: a pre-existing EXIT trap is chained on early worker exit" "1" \
+    "$(_count_in "${_S4}/exit-chain.txt" '^chained$')"
 _s4_cewl_alive=0
 if [[ "$_s4_cewl_pid" =~ ^[0-9]+$ ]]; then
     _s4_cewl_state="$(ps -o stat= -p "$_s4_cewl_pid" 2>/dev/null | tr -d '[:space:]' || true)"
@@ -2055,10 +2090,69 @@ t "policy list with no valid roots is rejected" "1" "$_pol_bad_rc"
 _pol_ws_rc=0
 ( DOMAINS="example.com"; PORT_SCAN_ROOTS="  "; validate_args >/dev/null 2>&1 ) || _pol_ws_rc=$?
 t "whitespace-only policy list is rejected" "1" "$_pol_ws_rc"
-t "phase2 applies the root policy to cloud_enum keywords" "1" \
-    "$(grep -cE '^[[:space:]]*[^#[:space:]].*_filter_roots_by_policy "\$root_domains_file"' "${SCRIPT_DIR}/lib/phase2.sh")"
-t "phase3 applies the root policy to port-scan candidates" "1" \
-    "$(grep -cE '^[[:space:]]*[^#[:space:]].*_filter_ips_by_root_policy "\$dns_tsv"' "${SCRIPT_DIR}/lib/phase3.sh")"
+_CEH="$(mktemp -d)"
+printf 'alpha.com\nbeta.com\ngamma.org\nsub.alpha.com\n' > "${_CEH}/roots.txt"
+_ceh_counts="$(_cloud_enum_roots_keywords "${_CEH}/roots.txt" "${_CEH}/filtered.txt" "${_CEH}/kw.txt" "alpha.com,gamma.org" "")"
+t "phase2 keyword policy reports kept/dropped roots" "3 1" "$_ceh_counts"
+t "phase2 keyword policy writes one keyword per allowed root" "3" "$(_lines "${_CEH}/kw.txt")"
+t "phase2 keyword policy extracts first labels" "1" "$(_count_in "${_CEH}/kw.txt" '^alpha$')"
+t "phase2 keyword policy extracts the first label of a sub-root" "1" "$(_count_in "${_CEH}/kw.txt" '^sub$')"
+t "phase2 keyword policy keeps gamma and drops beta" "1" "$(_count_in "${_CEH}/kw.txt" '^gamma$')"
+t "phase2 keyword policy drops excluded root" "0" "$(_count_in "${_CEH}/kw.txt" '^beta$')"
+t "phase2 keyword policy removes its filtered temp file" "0" "$([[ -e "${_CEH}/filtered.txt" ]] && echo 1 || echo 0)"
+_ceh_exc="$(_cloud_enum_roots_keywords "${_CEH}/roots.txt" "${_CEH}/filtered2.txt" "${_CEH}/kw2.txt" "" "beta.com")"
+t "phase2 keyword policy applies exclude-only lists" "3 1" "$_ceh_exc"
+rm -rf "$_CEH"
+
+_P3H="$(mktemp -d)"
+printf 'hostname\troot_domain\tdiscovery_sources\tA\tAAAA\tCNAME\tresolution_status\n' > "${_P3H}/canonical_dns.tsv"
+printf 'a1.example.com\texample.com\ts\t1.1.1.1\t\t\tresolved\n' >> "${_P3H}/canonical_dns.tsv"
+printf 'b1.other.com\tother.com\ts\t2.2.2.2\t\t\tresolved\n' >> "${_P3H}/canonical_dns.tsv"
+printf 'a1.example.com 1.1.1.1\nb1.other.com 2.2.2.2\n' > "${_P3H}/domain_ip_map.txt"
+printf '1.1.1.1\n2.2.2.2\n' > "${_P3H}/nmap_candidates.txt"
+(
+    PORT_SCAN_ROOTS="example.com"
+    PORT_SCAN_EXCLUDE_ROOTS=""
+    _apply_port_scan_root_policy "${_P3H}" "${_P3H}/canonical_dns.tsv" > "${_P3H}/log1.txt" 2>&1
+)
+t "phase3 policy helper filters candidates in place" "1.1.1.1" "$(cat "${_P3H}/nmap_candidates.txt")"
+t "phase3 policy helper logs kept and excluded counts" "1" \
+    "$(_count_in "${_P3H}/log1.txt" 'kept 1 candidate IP(s), excluded 1')"
+printf '1.1.1.1\n2.2.2.2\n' > "${_P3H}/nmap_candidates.txt"
+(
+    PORT_SCAN_ROOTS=""
+    PORT_SCAN_EXCLUDE_ROOTS=""
+    _apply_port_scan_root_policy "${_P3H}" "${_P3H}/canonical_dns.tsv" > /dev/null 2>&1
+)
+t "phase3 policy helper is a no-op when unset" "2" "$(_lines "${_P3H}/nmap_candidates.txt")"
+rm -rf "${_P3H}"
+t "phase2 run_phase2 calls the keyword policy helper" "1" \
+    "$(grep -cE '^[[:space:]]*[^#[:space:]][^#]*_cloud_enum_roots_keywords "\$root_domains_file"' "${SCRIPT_DIR}/lib/phase2.sh")"
+t "phase3 run_phase3 calls the port-scan policy helper" "1" \
+    "$(grep -cE '^[[:space:]]*_apply_port_scan_root_policy "\$pdir"' "${SCRIPT_DIR}/lib/phase3.sh")"
+
+# ── a worker clears the parent shell's EXIT trap before running a domain ─────
+# A fork inherits the main shell's EXIT trap text (e.g. _doh_proxy_stop) via
+# `trap -p EXIT` even though it would not execute it itself. Stage 4 chains a
+# worker-local EXIT trap, so the inherited one must be cleared at worker start
+# or an abnormal worker exit would evaluate _doh_proxy_stop inside the worker
+# and kill the shared DoH proxy.
+_WX="$(mktemp -d)"
+mkdir -p "$_WX/out/phase1"
+printf 'a.test\n' > "$_WX/domains.txt"
+(
+    export OUTPUT_DIR="$_WX/out"
+    trap 'echo PARENT_EXIT >> "$OUTPUT_DIR/parent_exit.log"' EXIT
+    process_domain() {
+        local d="$1" pdir="$2" phase="${3:-all}"
+        mkdir -p "$pdir/$d"
+        trap -p EXIT > "$pdir/$d.exit_trap.txt"
+    }
+    PARALLEL_DOMAINS=1 DOMAIN_TIMEOUT=0 run_phase1 "$_WX/domains.txt" > "$_WX/run.log" 2>&1
+) || true
+t "worker clears the inherited parent EXIT trap" "0" \
+    "$(_count_in "$_WX/out/phase1/a.test.exit_trap.txt" 'trap')"
+rm -rf "$_WX"
 
 # ── domain watchdog kills background stage children, not only the shell ──────
 _WD="$(mktemp -d)"
