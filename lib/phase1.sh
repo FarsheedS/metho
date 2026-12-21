@@ -966,19 +966,13 @@ WORDBASE
             # number mutations and port suffixes — a near-no-op for domains
             # without digits/ports in their subdomains (verified in E2E
             # testing: fast mode → 0 permutations).
-            # Volume is controlled by this byte cap (head -c cuts
-            # mid-generation, so a runaway generator can't outlast
-            # DNSGEN_TIMEOUT either). It, not DNSGEN_MAX_INPUT upstream, is the
-            # binding limit on a sub-threshold domain — see the lever note above.
-            # Filter to strict hostnames: dnsgen v2 logs (rich) go to
-            # STDOUT, not stderr — the "Generated N variations" INFO line
-            # and spinner escapes would otherwise land in the permutations
-            # file (verified empirically: 4 junk lines for a 1-domain input).
-            # PIPESTATUS must be read before anything else runs, and the pipeline
-            # may legitimately "fail" (grep exits 1 on no match), so errexit is
-            # suspended around it — the same save/restore idiom bounded_parallel
-            # uses. The byte cap downstream means dnsgen is the first stage of
-            # this pipeline (index 0).
+            # The generator output is filtered to strict hostnames: dnsgen v2
+            # logs (rich) go to STDOUT, not stderr — the "Generated N
+            # variations" INFO line and spinner escapes would otherwise land in
+            # the permutations file (verified empirically: 4 junk lines for a
+            # 1-domain input). errexit is suspended around the call so its
+            # non-zero exit is captured in _dg_rc (the capped check) instead of
+            # aborting the worker.
             local _dg_prev_e=0 _dg_rc=0
             local _dg_cap="${DNSGEN_MAX_OUTPUT_BYTES:-524288}"
             local _dg_raw="dnsgen_permutations.raw"
@@ -999,7 +993,9 @@ WORDBASE
                 # A killed writer leaves a half-written last line: drop it before
                 # the hostname filter, or a fragment like `am-prd2us-lb.rf` can
                 # pass as a candidate.
-                [[ -s "$_dg_raw" ]] && sed -i '$ d' "$_dg_raw" 2>/dev/null || true
+                if [[ -s "$_dg_raw" ]]; then
+                    sed '$ d' "$_dg_raw" > "${_dg_raw}.cut" 2>/dev/null && mv "${_dg_raw}.cut" "$_dg_raw" || rm -f "${_dg_raw}.cut"
+                fi
             fi
             grep -E '^[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?)+$' \
                 "$_dg_raw" | sort -u > dnsgen_permutations.txt || : > dnsgen_permutations.txt

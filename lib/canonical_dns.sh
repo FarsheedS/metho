@@ -283,7 +283,7 @@ _dnsx_resolve_to() {
         < "$input" 2>>"${out}.status.stderr" >> "${out}.status" || _st_rc=$?
     if _was_capped "$_st_rc"; then
         _record_truncation "${domain:-all}" "dnsx-status" "hit its ${_remaining}s window — answer statuses are partial for this batch"
-        log_warn "Canonical DNS: status pass was KILLED at its ${cap}s cap — unclassified names stay 'timeout'"
+        log_warn "Canonical DNS: status pass was KILLED at its ${_remaining}s window — unclassified names stay 'timeout'"
     fi
     return "$rc"
 }
@@ -463,7 +463,11 @@ canonical_dns_resolve_pending() {
     # on large corpora, mislabeled every unprocessed host as "timeout", and left
     # the pile for the next stage to re-grind pass after pass.
     local eff_timeout
-    eff_timeout=$(_dnsx_scaled_cap "$pending_count")
+    # 4 queries per name: the resolve pass asks A + AAAA + CNAME, the status pass
+    # one more query per name. Sizing for one query left the status pass with no
+    # time on large batches (it was then skipped or killed, and no name got its
+    # no_records/nxdomain label).
+    eff_timeout=$(_dnsx_scaled_cap "$pending_count" 4)
 
     # Make sure the transport is still alive before a batch depends on it: a
     # long multi-domain run outlives the proxy's process by many hours.
@@ -473,6 +477,7 @@ canonical_dns_resolve_pending() {
     : > "$dnsx_json"
     : > "${dnsx_json}.stderr"
     : > "${dnsx_json}.status"
+    : > "${dnsx_json}.status.stderr"
     local _resolve_rc=0
     _dnsx_resolve_to "$pending_file" "$dnsx_json" "$_primary" "$eff_timeout" || _resolve_rc=$?
     if _was_capped "$_resolve_rc"; then
