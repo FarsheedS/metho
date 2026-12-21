@@ -83,8 +83,12 @@ run_phase1() {
     # Phase 2 and Phase 3 consume.
     _process_domain_wrapper() {
         local _d="$1" _phase="${2:-all}" _cap="${DOMAIN_TIMEOUT:-7200}"
+        local _saved_cwd="$PWD"
         if [[ "$_cap" -le 0 ]]; then
-            process_domain "$_d" "$pdir" "$_phase"
+            # Subshell: process_domain cd's into the domain directory and must not
+            # move the caller (the active-worker loop lists its queue by a path).
+            ( process_domain "$_d" "$pdir" "$_phase" )
+            cd "$_saved_cwd" 2>/dev/null || true
             return 0
         fi
         # Run the domain as a background job in THIS shell so it keeps every
@@ -111,6 +115,7 @@ run_phase1() {
             : > "${pdir}/${_d}.truncated" 2>/dev/null || true
             _record_truncation "$_d" "domain-watchdog" "killed at ${_cap}s"
         fi
+        cd "$_saved_cwd" 2>/dev/null || true
         return 0
     }
 
@@ -126,6 +131,11 @@ run_phase1() {
     # --parallel-domains (the old behaviour: N full domain workers).
     local _p_workers="${PASSIVE_PARALLEL_DOMAINS:-$_workers}"
     local _a_workers="${ACTIVE_PARALLEL_DOMAINS:-$_workers}"
+    local _pmax="${PASSIVE_PARALLEL_MAX:-16}"
+    if (( _p_workers > _pmax )); then
+        log_warn "PASSIVE_PARALLEL_DOMAINS=${_p_workers} exceeds PASSIVE_PARALLEL_MAX=${_pmax} — clamping (each passive worker runs subfaster, crt.name, GitHub, AXFR and Waymore with its own threads)"
+        _p_workers=$_pmax
+    fi
     (( _p_workers > domain_count )) && _p_workers=$domain_count
     (( _a_workers > domain_count )) && _a_workers=$domain_count
     (( _a_workers > _budget )) && _a_workers=$_budget
@@ -150,7 +160,9 @@ run_phase1() {
         # _a_workers active workers (1 = all active stages of all domains run
         # one domain at a time, in root-list order).
         log_info "Split pipeline: ${_p_workers} passive worker(s) (third-party sources, any number of domains) + ${_a_workers} active worker(s) per domain (target-facing: resolution, httpx, brute force, dnsgen, crawl) — per-worker target HTTP budget: ${METHO_HTTPX_RATE}/s, aggregate ${_budget}/s; per-worker dnsx: ${METHO_DNSX_RATE}/s, aggregate ${_dns_budget}/s"
-        local _qdir="${pdir}/.active_queue" _qdone="${pdir}/.passive_done"
+        local _qroot
+        _qroot=$(cd "$pdir" && pwd)                       # absolute: workers cd elsewhere
+        local _qdir="${_qroot}/.active_queue" _qdone="${_qroot}/.passive_done"
         rm -rf "$_qdir"; mkdir -p "$_qdir"; rm -f "$_qdone"
 
         _active_worker_loop() {
@@ -1022,9 +1034,10 @@ WORDBASE
                 perm_count=$(wc -l < dnsgen_permutations.txt)
                 log_info "  Generated $perm_count permutation candidates, resolving..."
 
-                # Dynamic timeout scaled to the candidate count and the DNS rate.
+                # Timeout scaled to the candidate count and the DNS rate, at 3
+                # queries per name (A + CNAME plus the wildcard-detection probes).
                 local _resolve_timeout
-                _resolve_timeout=$(_dnsx_scaled_cap "$perm_count")
+                _resolve_timeout=$(_dnsx_scaled_cap "$perm_count" 3)
 
 
                 local _perm_rc=0
@@ -1036,7 +1049,7 @@ WORDBASE
                 timeout "$_resolve_timeout" dnsx \
                     -l dnsgen_permutations.txt \
                     -silent -auto-wildcard -wt 1 \
-                    -a -aaaa -cname -json \
+                    -a -cname -json \
                     -r "${RESOLVERS_FILE:-/opt/scripts/wordlists/resolvers.txt}" \
                     -t "$(_dnsx_threads)" -timeout "$(_dnsx_query_timeout)" \
                     -rl "$(_dnsx_rate_limit)" \

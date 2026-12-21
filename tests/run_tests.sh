@@ -70,6 +70,10 @@ t "apex fallback lowercases its input" "example.co.uk" "$(_METHO_APEX_USE_PSL=0 
 t "apex fallback agrees with the PSL on co.kr" "mcdonalds.co.kr" "$(_METHO_APEX_USE_PSL=0 registrable_apex www.mcdonalds.co.kr)"
 t "apex fallback: unknown suffix falls back to the last two labels" "example.zz" "$(_METHO_APEX_USE_PSL=0 registrable_apex www.example.zz)"
 
+# Query-type multiplier: dnsgen resolution asks A + CNAME (3 with wildcard probes).
+t "scaled cap: single query type" "600" "$(DNSX_TIMEOUT=0 _dnsx_scaled_cap 3000 1)"
+t "scaled cap: query-type multiplier applies" "1800" "$(DNSX_TIMEOUT=0 _dnsx_scaled_cap 3000 3)"
+
 # ── dnsgen ranking + cap ──
 DGMP="$(mktemp -d)"
 printf 'api.mcdonalds.com\nstaging.mcdonalds.com\ndev.mcdonalds.com\n' > "$DGMP/seeds.txt"
@@ -137,6 +141,25 @@ t "split pipeline: no active phase starts before its passive phase ended" "1" \
 split_run default
 t "default (no split flags): one pool runs each domain end to end" "4" "$(grep -c '^start all ' "$SPT/events.log")"
 t "default: no split log line" "0" "$(grep -c 'Split pipeline' "$SPT/run.log" || true)"
+# The active worker must find its queue even when OUTPUT_DIR is relative and
+# process_domain changes directory (DOMAIN_TIMEOUT=0 path).
+rm -rf "$SPT/relout"; mkdir -p "$SPT/relout/phase1"; : > "$SPT/events.log"
+printf 'a.test\nb.test\nc.test\n' > "$SPT/domains.txt"
+(
+    cd "$SPT" || exit 1
+    export OUTPUT_DIR="relout"
+    process_domain() {
+        local d="$1" pdir="$2" phase="${3:-all}"
+        mkdir -p "$pdir/$d"; cd "$pdir/$d" || return 1
+        echo "start $phase $d" >> "$SPT/events.log"
+        sleep 0.2
+        echo "end $phase $d" >> "$SPT/events.log"
+    }
+    PASSIVE_PARALLEL_DOMAINS=2 ACTIVE_PARALLEL_DOMAINS=1 PARALLEL_DOMAINS=1 DOMAIN_TIMEOUT=0 \
+        run_phase1 "$SPT/domains.txt" > "$SPT/run-rel.log" 2>&1
+)
+t "relative OUTPUT_DIR: all active phases ran despite cwd changes" "3" "$(grep -c '^start active ' "$SPT/events.log")"
+t "relative OUTPUT_DIR: all active phases finished" "3" "$(grep -c '^end active ' "$SPT/events.log")"
 rm -rf "$SPT"
 
 # ── normalize_hostname ──
@@ -877,6 +900,16 @@ t "the salvaged address is recorded" "93.184.216.34" \
 printf 'r-retry-nx.example.com\nr-retry-empty.example.com\nr-retry-sf.example.com\n' > "$W2/in-rc2.txt"
 canonical_dns_add_sources "test" "$W2/in-rc2.txt" "example.com" > /dev/null
 FAKE_DNSX_NX="" canonical_dns_resolve_pending > /dev/null 2>&1
+# A host the resolve pass answered with A + CNAME must keep its CNAME; the
+# status pass (A-only) may only fill in hosts with NO records.
+printf 'mix.example.com\n' > "$W2/in-mix.txt"
+canonical_dns_add_sources "test" "$W2/in-mix.txt" "example.com" > /dev/null
+FAKE_DNSX_A="mix.example.com" FAKE_DNSX_CNAME="mix.example.com=target.example.net" FAKE_DNSX_NX="" \
+    canonical_dns_resolve_pending > /dev/null 2>&1
+t "status-pass A does not erase the resolve-pass CNAME" "target.example.net" \
+  "$(awk -F'\t' '$1=="mix.example.com"{print $6}' "$CANONICAL_DNS_TSV")"
+t "the mixed host keeps its address too" "93.184.216.34" \
+  "$(awk -F'\t' '$1=="mix.example.com"{print $4}' "$CANONICAL_DNS_TSV")"
 t "retry fixture starts as timeout" "timeout" "$(_cds r-retry-nx.example.com)"
 FAKE_DNSX_NOANSWER="r-retry-empty.example.com" \
 FAKE_DNSX_SERVFAIL="r-retry-sf.example.com" \

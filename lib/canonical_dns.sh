@@ -267,7 +267,9 @@ _dnsx_resolve_to() {
     # passes together stay within cap (the primary may have used most of it).
     local _remaining=$(( cap - ( $(date +%s) - _t0 ) ))
     if (( _remaining < 5 )); then
-        _record_truncation "${domain:-all}" "dnsx-status" "no time left after the resolve pass hit its ${cap}s window — unclassified names stay 'timeout'"
+        # Nothing was cut: the status pass simply did not run (names that were slow
+        # stay 'timeout', which the NXDOMAIN label pass still settles). Not a truncation.
+        log_info "Canonical DNS: no time left in the ${cap}s window for the status pass — unanswered names stay 'timeout'"
         return "$rc"
     fi
     (( _remaining > cap )) && _remaining=$cap
@@ -358,7 +360,7 @@ _dnsx_rate_limit() {
 # exits, so an over-generous cap costs nothing when a pass finishes early.
 # Both knobs are env-overridable, per the settings-block convention.
 _dnsx_scaled_cap() {
-    local count="$1"
+    local count="$1" mult="${2:-1}"
     local cap="${DNSX_TIMEOUT}"
     local _per_sec="${DNSX_CAP_QUERIES_PER_SEC:-15}"
     local _ceiling="${DNSX_CAP_CEILING:-5400}"
@@ -373,7 +375,8 @@ _dnsx_scaled_cap() {
     # name is 1 + retries. Ignoring retries sized the cap for one attempt and
     # killed batches whose corpus needed retries (now recorded, but partial).
     local _attempts=$(( 1 + ${DNSX_RETRY:-2} ))
-    local _queries=$(( count * _attempts ))
+    # mult = queries per name this pass sends (3 for -a -aaaa -cname, 2 for -a -cname).
+    local _queries=$(( count * _attempts * mult ))
     local scaled=$(( (_queries + _per_sec - 1) / _per_sec ))
     (( scaled > cap )) && cap=$scaled
     (( cap > _ceiling )) && cap=$_ceiling
@@ -656,9 +659,15 @@ canonical_dns_resolve_pending() {
                 else "timeout" end)]
             | @tsv
         ' "$dnsx_json" > "$dnsx_map" 2>/dev/null || : > "$dnsx_map"
-        # Addresses the resolve pass lost (e.g. its query timed out) but the
-        # status pass received on the same name.
-        [[ -s "$status_records" ]] && cat "$status_records" >> "$dnsx_map"
+        # Addresses the resolve pass lost (e.g. its query timed out — or the
+        # whole primary pass produced nothing) but the status pass received on
+        # the same name. Only for hosts the resolve pass has NO record for: the
+        # status pass is A-only, so appending it over an A+AAAA+CNAME row would
+        # erase those columns.
+        if [[ -s "$status_records" ]]; then
+            awk -F'\t' 'FILENAME == ARGV[1] { if ($2 != "" || $3 != "" || $4 != "") have[$1] = 1; next }
+                        !($1 in have)' "$dnsx_map" "$status_records" >> "$dnsx_map"
+        fi
         rm -f "$status_records"
 
         # Record-bearing count for the health line below. "The transport did

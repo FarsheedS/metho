@@ -1376,12 +1376,14 @@ parse_args() {
                 echo "                            --with-cloud-enum). dnsx concurrency is transport-aware — see"
                 echo "                            DNSX_THREADS_DOH/_UDP; dnsx rate is --dns-rate-limit"
                 echo "  --parallel-hosts N         Hosts crawled in parallel per tool (default: 5)"
-                echo "  --parallel-domains N       Root domains processed in parallel in Phase 1 (default: 1)."
+                echo "  --parallel-domains N       Root domains processed in parallel in Phase 1 (default: 3; use 1 for a single-worker run)."
                 echo "  --passive-parallel-domains N  Domains whose PASSIVE phase (subfaster, crt.name, GitHub,"
-                echo "                            AXFR, Waymore) may run at once (default: --parallel-domains)."
+                echo "                            AXFR, Waymore) may run at once (default: --parallel-domains,"
+                echo "                            capped at PASSIVE_PARALLEL_MAX=16; third-party sources)."
                 echo "  --active-parallel-domains N   Domains whose ACTIVE phase (DNS resolution + httpx, brute"
                 echo "                            force, dnsgen, crawl, rounds) may run at once (default:"
-                echo "                            --parallel-domains; 1 keeps all active stages serial)."
+                echo "                            --parallel-domains, bounded by --rate-limit and --dns-rate-limit;"
+                echo "                            1 keeps all active stages serial)."
                 echo "                            The HTTP budget is divided across workers; keep 1 for low rates"
                 echo "  --doh-proxy-threads N      Concurrent DoH requests the local proxy may have in"
                 echo "                            flight (default: 128). Size it to at least"
@@ -1681,6 +1683,10 @@ checkpoint() {
 # ── Directory Setup ──────────────────────────────────────────────────────────
 setup_dirs() {
     mkdir -p "${OUTPUT_DIR}"/{phase1,phase2,phase3,final,config}
+    # Absolute from here on: per-domain workers cd into their own directories, so a
+    # relative --output (./out) would make paths like the split-pipeline queue
+    # unresolvable from a worker that changed directory.
+    OUTPUT_DIR="$(cd "${OUTPUT_DIR}" && pwd)"
     # A port file left by a previous run would let the readiness wait below
     # succeed instantly against a proxy that is not running, which is how you
     # get a whole run resolving against a dead port.
