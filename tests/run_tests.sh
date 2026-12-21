@@ -2131,6 +2131,29 @@ t "phase2 run_phase2 calls the keyword policy helper" "1" \
 t "phase3 run_phase3 calls the port-scan policy helper" "1" \
     "$(grep -cE '^[[:space:]]*_apply_port_scan_root_policy "\$pdir"' "${SCRIPT_DIR}/lib/phase3.sh")"
 
+# ── a worker clears the parent shell's EXIT trap before running a domain ─────
+# A fork inherits the main shell's EXIT trap text (e.g. _doh_proxy_stop) via
+# `trap -p EXIT` even though it would not execute it itself. Stage 4 chains a
+# worker-local EXIT trap, so the inherited one must be cleared at worker start
+# or an abnormal worker exit would evaluate _doh_proxy_stop inside the worker
+# and kill the shared DoH proxy.
+_WX="$(mktemp -d)"
+mkdir -p "$_WX/out/phase1"
+printf 'a.test\n' > "$_WX/domains.txt"
+(
+    export OUTPUT_DIR="$_WX/out"
+    trap 'echo PARENT_EXIT >> "$OUTPUT_DIR/parent_exit.log"' EXIT
+    process_domain() {
+        local d="$1" pdir="$2" phase="${3:-all}"
+        mkdir -p "$pdir/$d"
+        trap -p EXIT > "$pdir/$d.exit_trap.txt"
+    }
+    PARALLEL_DOMAINS=1 DOMAIN_TIMEOUT=0 run_phase1 "$_WX/domains.txt" > "$_WX/run.log" 2>&1
+) || true
+t "worker clears the inherited parent EXIT trap" "0" \
+    "$(_count_in "$_WX/out/phase1/a.test.exit_trap.txt" 'trap')"
+rm -rf "$_WX"
+
 # ── domain watchdog kills background stage children, not only the shell ──────
 _WD="$(mktemp -d)"
 mkdir -p "$_WD/out/phase1"

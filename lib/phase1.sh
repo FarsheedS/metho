@@ -84,6 +84,12 @@ run_phase1() {
     _process_domain_wrapper() {
         local _d="$1" _phase="${2:-all}" _cap="${DOMAIN_TIMEOUT:-7200}"
         local _saved_cwd="$PWD"
+        # A worker subshell inherits the main shell's EXIT trap text (e.g. the
+        # DoH proxy stop trap) via `trap -p EXIT`, even though it would not run
+        # it itself. Stage 4 chains a worker-local EXIT trap; without clearing
+        # the inherited one here, an abnormal worker exit would evaluate
+        # `_doh_proxy_stop` inside the worker and kill the shared proxy.
+        trap - EXIT
         if [[ "$_cap" -le 0 ]]; then
             # Subshell: process_domain cd's into the domain directory and must not
             # move the caller (the active-worker loop lists its queue by a path).

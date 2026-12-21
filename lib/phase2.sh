@@ -174,6 +174,7 @@ run_phase2() {
 
         # Build the keyword set. cloud_enum's -k takes ONE keyword per flag.
         local -a ce_kw=()
+        local _kw
         if [[ -n "$CLOUD_ENUM_KEYWORDS" ]]; then
             read -ra _tmp <<< "${CLOUD_ENUM_KEYWORDS//,/ }"
             ce_kw+=("${_tmp[@]}")

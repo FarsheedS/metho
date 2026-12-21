@@ -1054,7 +1054,9 @@ _metho_pid_same() { # <pid> <start_time>
     _metho_pid_alive "$p" || return 1
     [[ -z "$want" ]] && return 0
     now=$(_metho_pid_start "$p")
-    [[ -z "$now" || "$now" == "$want" ]]
+    # An unreadable start time cannot prove identity: fail closed for the
+    # escalation so a recycled PID is never signalled.
+    [[ -n "$now" && "$now" == "$want" ]]
 }
 
 # Snapshot the process trees of the given roots: prints "pid<TAB>start_time"
@@ -1062,7 +1064,7 @@ _metho_pid_same() { # <pid> <start_time>
 _metho_tree_snapshot() { # <root pid...>
     local root p st seen=$'\n'
     for root in "$@"; do
-        [[ "$root" =~ ^[0-9]+$ ]] || continue
+        [[ "$root" =~ ^[1-9][0-9]*$ ]] || continue
         while IFS= read -r p; do
             [[ "$p" =~ ^[0-9]+$ ]] || continue
             if [[ "$seen" == *$'\n'"$p"$'\n'* ]]; then
@@ -1094,24 +1096,53 @@ _metho_kill_pids_escalate() { # <grace_seconds> <root pid...>
     shift
     [[ "$grace" =~ ^[0-9]+$ ]] || grace=10
     grace=$(( 10#$grace ))
-    (( $# > 0 )) || return 0
+    local -a roots=()
+    local root
+    for root in "$@"; do
+        # Reject invalid and process-group/session PIDs (0, -1, 1).
+        if [[ "$root" =~ ^[1-9][0-9]*$ ]] && (( root > 1 )); then
+            roots+=("$root")
+        fi
+    done
+    [[ ${#roots[@]} -gt 0 ]] || return 0
     local -a pids=()
     local -a starts=()
-    local p st idx dup any
+    local p st idx idx2 dup any
     while IFS=$'\t' read -r p st; do
-        [[ "$p" =~ ^[0-9]+$ ]] || continue
+        [[ "$p" =~ ^[1-9][0-9]*$ ]] || continue
         pids+=("$p")
         starts+=("$st")
-    done < <(_metho_tree_snapshot "$@")
+    done < <(_metho_tree_snapshot "${roots[@]}")
     [[ ${#pids[@]} -gt 0 ]] || return 0
     for (( idx=0; idx<${#pids[@]}; idx++ )); do
         kill -TERM "${pids[$idx]}" 2>/dev/null || true
     done
     local ticks=$(( grace * 5 )) i=0
     while (( i < ticks )); do
-        # Refresh descendants forked after the snapshot (no-ops once roots exit).
+        # Refresh from roots whose identity still matches, plus any known
+        # snapshot PID that is still alive and unchanged (covers descendants
+        # reparented when their original parent died). A recycled root is never
+        # re-walked.
+        local -a refresh=()
+        for (( idx=0; idx<${#roots[@]}; idx++ )); do
+            local _r="${roots[$idx]}"
+            # Find this root's recorded start time, if it was in the snapshot.
+            for (( idx2=0; idx2<${#pids[@]}; idx2++ )); do
+                if [[ "${pids[$idx2]}" == "$_r" ]]; then
+                    if _metho_pid_same "$_r" "${starts[$idx2]}"; then
+                        refresh+=("$_r")
+                    fi
+                    break
+                fi
+            done
+        done
+        for (( idx=0; idx<${#pids[@]}; idx++ )); do
+            if _metho_pid_same "${pids[$idx]}" "${starts[$idx]}"; then
+                refresh+=("${pids[$idx]}")
+            fi
+        done
         while IFS=$'\t' read -r p st; do
-            [[ "$p" =~ ^[0-9]+$ ]] || continue
+            [[ "$p" =~ ^[1-9][0-9]*$ ]] || continue
             dup=0
             for (( idx=0; idx<${#pids[@]}; idx++ )); do
                 if [[ "${pids[$idx]}" == "$p" ]]; then
@@ -1124,7 +1155,7 @@ _metho_kill_pids_escalate() { # <grace_seconds> <root pid...>
                 starts+=("$st")
                 kill -TERM "$p" 2>/dev/null || true
             fi
-        done < <(_metho_tree_snapshot "$@")
+        done < <(_metho_tree_snapshot ${refresh[@]+"${refresh[@]}"})
         any=0
         for (( idx=0; idx<${#pids[@]}; idx++ )); do
             if _metho_pid_same "${pids[$idx]}" "${starts[$idx]}"; then
