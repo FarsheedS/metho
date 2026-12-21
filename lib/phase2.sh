@@ -8,6 +8,25 @@
 # reveal cloud infrastructure. Any newly discovered hostnames are merged into
 # the canonical dataset and resolved incrementally.
 
+# _cloud_enum_roots_keywords <roots_file> <filtered_roots_out> <keywords_out> <include_csv> <exclude_csv>
+# Filters the root list by the per-root policy, writes one keyword (first label
+# of each surviving root) per line to <keywords_out>, removes the temp filtered
+# roots file, and echoes "<kept> <dropped>".
+_cloud_enum_roots_keywords() {
+    local roots_file="$1" filtered_out="$2" kw_out="$3" inc="${4:-}" exc="${5:-}"
+    local counts d
+    counts=$(_filter_roots_by_policy "$roots_file" "$filtered_out" "$inc" "$exc")
+    : > "$kw_out"
+    if [[ -s "$filtered_out" ]]; then
+        while IFS= read -r d; do
+            [[ -z "$d" ]] && continue
+            printf '%s\n' "${d%%.*}" >> "$kw_out"
+        done < "$filtered_out"
+    fi
+    rm -f "$filtered_out"
+    printf '%s\n' "$counts"
+}
+
 run_phase2() {
     local pdir="${OUTPUT_DIR}/phase2"
     mkdir -p "$pdir"
@@ -163,20 +182,21 @@ run_phase2() {
             # Per-root policy: only roots allowed by --cloud-enum-roots /
             # --cloud-enum-exclude-roots contribute keywords (default: all).
             # Explicitly supplied CLOUD_ENUM_KEYWORDS above are never filtered.
-            local _ce_roots_file="${pdir}/.cloud_enum_roots.txt"
+            local _ce_kw_file="${pdir}/.cloud_enum_keywords.txt"
             local _ce_root_counts _ce_root_kept _ce_root_dropped
-            _ce_root_counts=$(_filter_roots_by_policy "$root_domains_file" "$_ce_roots_file" \
+            _ce_root_counts=$(_cloud_enum_roots_keywords "$root_domains_file" \
+                "${pdir}/.cloud_enum_roots.txt" "$_ce_kw_file" \
                 "${CLOUD_ENUM_ROOTS:-}" "${CLOUD_ENUM_EXCLUDE_ROOTS:-}")
             _ce_root_kept="${_ce_root_counts%% *}"
             _ce_root_dropped="${_ce_root_counts##* }"
             if [[ "${_ce_root_dropped:-0}" -gt 0 ]]; then
                 log_info "  Cloud_Enum: root policy kept ${_ce_root_kept} root(s), excluded ${_ce_root_dropped} (--cloud-enum-roots / --cloud-enum-exclude-roots)"
             fi
-            while read -r d; do
-                [[ -z "$d" ]] && continue
-                ce_kw+=("${d%%.*}")
-            done < "$_ce_roots_file"
-            rm -f "$_ce_roots_file"
+            while IFS= read -r _kw; do
+                [[ -z "$_kw" ]] && continue
+                ce_kw+=("$_kw")
+            done < "$_ce_kw_file"
+            rm -f "$_ce_kw_file"
         fi
 
         if [[ ${#ce_kw[@]} -gt 0 ]]; then
