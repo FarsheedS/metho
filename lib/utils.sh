@@ -659,7 +659,8 @@ _registrable_apex_psl() {
 }
 
 registrable_apex() {
-    local host="${1%.}"
+    local host
+    host=$(printf '%s' "${1%.}" | tr '[:upper:]' '[:lower:]')
     local _psl
     if [[ "${_METHO_APEX_USE_PSL:-1}" != "0" ]] && _psl=$(_registrable_apex_psl "$host"); then
         printf '%s\n' "$_psl"

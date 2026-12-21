@@ -245,7 +245,8 @@ canonical_dns_add_sources() {
 # check) passes 0 to skip it.
 _dnsx_resolve_to() {
     local input="$1" out="$2" resolver="$3" cap="$4" with_status="${5:-1}"
-    local rc=0
+    local rc=0 _t0
+    _t0=$(date +%s)
     cat "$input" | timeout "$cap" dnsx \
         -silent -a -aaaa -cname -json \
         -retry "${DNSX_RETRY}" \
@@ -262,16 +263,24 @@ _dnsx_resolve_to() {
         return "$rc"
     fi
     local _st_rc=0
-    timeout "$cap" dnsx \
+    # Bound the status pass by what is LEFT of the pass budget, so the two
+    # passes together stay within cap (the primary may have used most of it).
+    local _remaining=$(( cap - ( $(date +%s) - _t0 ) ))
+    if (( _remaining < 5 )); then
+        _record_truncation "${domain:-all}" "dnsx-status" "no time left after the resolve pass hit its ${cap}s window — unclassified names stay 'timeout'"
+        return "$rc"
+    fi
+    (( _remaining > cap )) && _remaining=$cap
+    timeout "$_remaining" dnsx \
         -silent -resp -json \
         -retry 1 \
         -r "$resolver" \
         -timeout "$(_dnsx_query_timeout)" \
         -t "$(_dnsx_threads)" \
         -rl "$(_dnsx_rate_limit)" \
-        < "$input" 2>>"${out}.stderr" >> "${out}.status" || _st_rc=$?
+        < "$input" 2>>"${out}.status.stderr" >> "${out}.status" || _st_rc=$?
     if _was_capped "$_st_rc"; then
-        _record_truncation "${domain:-all}" "dnsx-status" "hit its ${cap}s cap — answer statuses are partial for this batch"
+        _record_truncation "${domain:-all}" "dnsx-status" "hit its ${_remaining}s window — answer statuses are partial for this batch"
         log_warn "Canonical DNS: status pass was KILLED at its ${cap}s cap — unclassified names stay 'timeout'"
     fi
     return "$rc"
@@ -426,7 +435,7 @@ canonical_dns_resolve_pending() {
 
     if [[ "$pending_count" -eq 0 ]]; then
         log_info "Canonical DNS: no pending hostnames to resolve"
-        rm -f "$pending_file" "$dnsx_json" "${dnsx_json}.status"
+        rm -f "$pending_file" "$dnsx_json" "${dnsx_json}.status" "${dnsx_json}.status.stderr"
         return
     fi
 
@@ -442,7 +451,7 @@ canonical_dns_resolve_pending() {
 
     if ! command -v dnsx &>/dev/null; then
         log_error "dnsx not found — cannot resolve pending hostnames"
-        rm -f "$pending_file" "$dnsx_json" "${dnsx_json}.status"
+        rm -f "$pending_file" "$dnsx_json" "${dnsx_json}.status" "${dnsx_json}.status.stderr"
         return 1
     fi
 
@@ -609,9 +618,9 @@ canonical_dns_resolve_pending() {
     if [[ "${n_no_records:-0}" -gt 0 ]]; then
         log_info "Canonical DNS: ${n_no_records} hostname(s) were answered with no address (no_records — the resolver replied; not a timeout)"
     fi
-    rm -f "$answered_map"
+    rm -f "$answered_map" "${dnsx_json}.status" "${dnsx_json}.status.stderr"
 
-    if [[ -s "$dnsx_json" ]]; then
+    if [[ -s "$dnsx_json" || -s "$status_records" ]]; then
         local dnsx_map="${tsv}.dnsx_map"
         # dnsx JSON fields: .host, .a[], .aaaa[], .cname[].
         #
@@ -689,6 +698,7 @@ canonical_dns_resolve_pending() {
         rm -f "${tsv}.pre_resolve" "$dnsx_map"
     else
         mv "${tsv}.pre_resolve" "$tsv"
+        rm -f "$status_records"
     fi
 
     # ── Bogon/reserved-IP filter pass ───────────────────────────────────────
@@ -919,7 +929,7 @@ canonical_dns_resolve_pending() {
         log_info "  Reported in: $tsv (resolution_status=cname_only)"
     fi
 
-    rm -f "$pending_file" "$dnsx_json" "${dnsx_json}.status"
+    rm -f "$pending_file" "$dnsx_json" "${dnsx_json}.status" "${dnsx_json}.status.stderr"
 }
 
 # ── Distinguish "this name does not exist" from "we could not ask" ─────────────

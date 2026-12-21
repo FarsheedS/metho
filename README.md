@@ -127,7 +127,7 @@ The status vocabulary distinguishes *"this name does not exist"* from *"we could
 
 **That pass runs in Phase 1, immediately after the first resolution round** — before any `include_timeouts` retry. It previously ran only at the top of Phase 3, so Phase 1 Stage 7 and Phase 3 Stage 1 each re-ground the whole timeout pile first. On a measured pile (240-host sample of a real run): 84% NXDOMAIN, 10% SERVFAIL, 5% NODATA. Settling first turns a ~16,000-host retry set into ~1,700 and makes each dead name cost **one** query instead of three or four. It stays conservative — only a positively confirmed NXDOMAIN is promoted, SERVFAIL and every other unconfirmed case keep the `timeout` label — so nothing is written off on a guess.
 
-**Every resolve pass also asks for the resolver's status of each name** (`dnsx -resp`, one query per name; the proxy's cache makes repeats free when they land within its lifetime): a name the resolver answers `NXDOMAIN` is labelled at once, one it answers `NOERROR` with no A record is `no_records` (*asked and got nothing*), and an A record in that reply is merged like a resolve-pass hit. This matters on resolvers that return NOERROR for an empty zone (Google DoH does): before, every name in such a zone was recorded as `timeout` and the run called DNS broken. `SERVFAIL`, `REFUSED` and any other reply prove nothing and stay `timeout`. `no_records` rows are settled (never retried unless re-opened with `METHO_NXDOMAIN_RECHECK=1`, like `nxdomain`).
+**Every resolve pass also asks for the resolver's status of each name** (`dnsx -resp`, one query per name; for names that resolved, the proxy's cache answers the repeat within its lifetime — negative answers are not cached, so those cost one extra query): a name the resolver answers `NXDOMAIN` is labelled at once, one it answers `NOERROR` with no A record is `no_records` (*asked and got nothing*), and an A record in that reply is merged like a resolve-pass hit. This matters on resolvers that return NOERROR for an empty zone (Google DoH does): before, every name in such a zone was recorded as `timeout` and the run called DNS broken. `SERVFAIL`, `REFUSED` and any other reply prove nothing and stay `timeout`. `no_records` rows are settled (never retried unless re-opened with `METHO_NXDOMAIN_RECHECK=1`, like `nxdomain`).
 
 Re-discovery does **not** re-open a settled row. CT logs are historical, so the same dead names reappear on every run and resetting them would re-grind the entire pile, undoing the saving above. Set `METHO_NXDOMAIN_RECHECK=1` to re-open `nxdomain`, `no_records`, `bogon` and `cname_only` rows anyway, for when a name is genuinely expected to have come back (a decommissioned hostname reused for a new service, or a dangling CNAME whose target has been re-registered — the settled state most likely to change).
 
@@ -249,8 +249,8 @@ Options:
   --rate-limit N            Target-facing HTTP requests/second for httpx and Katana
                             (aggregate across parallel domain workers; default: 100)
   --httpx-threads N         httpx threads per process (default: 150, hard maximum 200).
-                            Capped to the effective per-process rate so low rate limits
-                            do not burst; values above the maximum are clamped and reported.
+                            On DoH capped to HTTPX_THREADS_DOH; the rate
+                            limit paces requests. Values above the maximum are clamped and reported.
   --cewl-max-hosts N        Max live hosts CeWL may crawl for the brute-force wordlist
                             (default: 300; 0 = unlimited)
   --crawl-max-hosts N       Max live hosts Katana/SubDomainizer may crawl

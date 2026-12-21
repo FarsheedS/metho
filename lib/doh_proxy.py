@@ -25,9 +25,10 @@ exactly the form we emit — the client is what is broken. See
 
 Design notes
 ------------
-* The proxy never parses DNS. It moves opaque wire-format bytes from a UDP
-  socket to an HTTPS POST and the response back. That is the whole contract,
-  which is why it can stay this small.
+* The proxy does not interpret DNS data. It moves opaque wire-format bytes
+  from a UDP socket to an HTTPS POST and the response back. The only parsing
+  is a walk over the response's record headers to read the answer TTL for the
+  response cache (and to refuse malformed replies); queries are never parsed.
 * Per-thread ``requests.Session`` with a bounded connection pool: a fresh TLS
   handshake per query would cap throughput far below what dnsx needs.
 * Endpoint rotation on failure — one dead endpoint must not stall the run.
@@ -108,6 +109,14 @@ MAX_UDP_RESPONSE = 4096
 _TRUNCATED_FLAG = 0x02  # byte 2, bit 1 of the DNS header
 
 
+def _cache_key(wire: bytes) -> bytes:
+    """Cache key: the question and the header flags that change the answer
+    (RD, CD), without the query ID (which every client picks at random)."""
+    if len(wire) < 12:
+        return wire
+    return wire[2:4] + wire[12:]
+
+
 def build_query(name: str, qtype: int = 1) -> bytes:
     """Minimal wire-format A query — no DNS library needed, the proxy never
     parses DNS and only needs bytes to send."""
@@ -144,17 +153,27 @@ def cache_ttl(response: bytes, max_ttl: float) -> float:
     offset = 12
     for _ in range(qd):
         offset = _skip_name(response, offset) + 4
+    # TTL comes from the ANSWER records only: the OPT pseudo-RR (type 41) that
+    # dnsx puts in the additional section carries TTL 0 (extended rcode/flags),
+    # and taking it as a record TTL would disable caching for every real query.
     ttls: list[int] = []
-    for _ in range(an + ns + ar):
+    total = an + ns + ar
+    for i in range(total):
         if offset + 10 > len(response):
-            break
+            return 0.0                                   # truncated/garbled: not cacheable
         offset = _skip_name(response, offset)
         if offset + 10 > len(response):
-            break
+            return 0.0
+        rtype = struct.unpack(">H", response[offset:offset + 2])[0]
         ttl = struct.unpack(">I", response[offset + 4:offset + 8])[0]
-        ttls.append(ttl)
         rdlen = struct.unpack(">H", response[offset + 8:offset + 10])[0]
         offset += 10 + rdlen
+        if offset > len(response):
+            return 0.0                                   # RDLENGTH past the packet
+        if i < an and rtype != 41:
+            ttls.append(ttl)
+    if offset != len(response):
+        return 0.0                                       # trailing bytes: not a clean answer
     if not ttls or max_ttl <= 0:
         return 0.0
     ttl = min(min(ttls), max_ttl)
@@ -415,7 +434,7 @@ class DohProxy:
     def _cache_get(self, wire: bytes) -> bytes | None:
         if self._cache is None:
             return None
-        key = wire[12:] if len(wire) > 12 else wire
+        key = _cache_key(wire)
         now = time.monotonic()
         with self._cache_lock:
             hit = self._cache.get(key)
@@ -437,7 +456,7 @@ class DohProxy:
         ttl = cache_ttl(response, self._cache_max_ttl)
         if ttl <= 0:
             return
-        key = wire[12:]
+        key = _cache_key(wire)
         now = time.monotonic()
         with self._cache_lock:
             if key in self._cache:
@@ -639,6 +658,9 @@ class DohProxy:
                     sock.sendto(cached, addr)
                 except OSError:
                     pass
+                if report and time.monotonic() - last_report >= 30:
+                    self._report()
+                    last_report = time.monotonic()
                 continue
             try:
                 self.pool.submit(self._handle, sock, wire, addr)

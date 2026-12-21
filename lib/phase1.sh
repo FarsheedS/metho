@@ -12,7 +12,7 @@
 #   * one new label on a seed (staging.mcdonalds.com, dev-api.mcdonalds.com):
 #     the normal way subdomains are named — scored highest;
 #   * a new label that shares a word with a seed label (dev-staging from
-#     staging.mcdonalds.com) — slightly lower;
+#     staging.mcdonalds.com) — ranked ABOVE an unrelated new label;
 #   * a recombination of labels already seen in the seeds (staging.dev.mcdonalds.com)
 #     — lower still, because those names are usually random;
 #   * deeper names below them; shorter names above; ties alphabetical.
@@ -20,7 +20,7 @@
 # (split on "-" and digits) so "staging" matches a seed "staging-api".
 _dnsgen_rank_cap() {
     local perm_file="$1" seeds_file="$2" cap="$3"
-    local scored="${perm_file}.scored" kept="${perm_file}.kept" dropped_file="${perm_file}.dropped"
+    local kept="${perm_file}.kept" dropped_file="${perm_file}.dropped"
     awk -v seeds_file="$seeds_file" '
         BEGIN {
             while ((getline sd < seeds_file) > 0) {
@@ -57,7 +57,7 @@ _dnsgen_rank_cap() {
         ' > "$kept" 2> "$dropped_file"
     mv "$kept" "$perm_file"
     local dropped
-    dropped=$(tr -d '[:space:]' < "$dropped_file"); rm -f "$dropped_file" "$scored"
+    dropped=$(tr -d '[:space:]' < "$dropped_file"); rm -f "$dropped_file"
     printf '%s\n' "${dropped:-0}"
 }
 
@@ -989,6 +989,24 @@ WORDBASE
                 "$_dg_raw" | sort -u > dnsgen_permutations.txt || : > dnsgen_permutations.txt
             rm -f "$_dg_raw"
 
+            # Drop names already in the canonical dataset BEFORE ranking/capping:
+            # they would otherwise take cap slots and then be thrown away.
+            # Skip permutations already present in the canonical dataset: resolving
+            # them again returns the same answer and adds nothing.
+            local _known_tsv="${CANONICAL_DNS_TSV:-${OUTPUT_DIR}/canonical_dns.tsv}"
+            if [[ -s "$_known_tsv" ]]; then
+                local _before_perm _after_perm
+                _before_perm=$(wc -l < dnsgen_permutations.txt 2>/dev/null | tr -d ' ')
+                awk -F'\t' 'FILENAME == ARGV[1] { if ($1 == "hostname" && $2 == "root_domain") next; if ($1 != "") known[tolower($1)] = 1; next }
+                            { if (!(tolower($0) in known)) print }' "$_known_tsv" dnsgen_permutations.txt > dnsgen_permutations.new \
+                    && mv dnsgen_permutations.new dnsgen_permutations.txt
+                _after_perm=$(wc -l < dnsgen_permutations.txt 2>/dev/null | tr -d ' ')
+                if [[ "${_before_perm:-0}" -gt "${_after_perm:-0}" ]]; then
+                    log_info "  dnsgen: skipped $(( _before_perm - _after_perm )) permutation(s) already in the canonical dataset"
+                fi
+                log_info "  dnsgen: $(wc -l < dnsgen_permutations.txt 2>/dev/null | tr -d ' ') new permutation candidate(s) to resolve"
+            fi
+
             # Rank and cap with the helper (unit-tested by tests/run_tests.sh).
             if [[ -s dnsgen_permutations.txt && "$(wc -c < dnsgen_permutations.txt | tr -d ' ')" -gt "$_dg_cap" ]]; then
                 local _dg_dropped=""
@@ -1004,37 +1022,10 @@ WORDBASE
                 perm_count=$(wc -l < dnsgen_permutations.txt)
                 log_info "  Generated $perm_count permutation candidates, resolving..."
 
-                # Resolve permutations using dnsx with wildcard detection.
-                # dnsx -wd performs inline wildcard filtering (replaces
-                # shuffledns -sw). -wt 1 = strict per-host wildcard check.
-                # -t 500 = high thread count (dnsx defaults to 100; we need
-                # massdns-level throughput for bulk permutation resolution).
-                # Dynamic timeout scaled to the candidate count and the actual
-                # DNS rate so a large set is not killed prematurely.
+                # Dynamic timeout scaled to the candidate count and the DNS rate.
                 local _resolve_timeout
                 _resolve_timeout=$(_dnsx_scaled_cap "$perm_count")
 
-                # Skip permutations already present in the canonical dataset: resolving
-                # them again returns the same answer and adds nothing.
-                local _known_tsv="${CANONICAL_DNS_TSV:-${OUTPUT_DIR}/canonical_dns.tsv}"
-                if [[ -s "$_known_tsv" ]]; then
-                    local _before_perm _after_perm
-                    _before_perm=$perm_count
-                    awk -F'\t' 'FILENAME == ARGV[1] { if ($1 == "hostname" && $2 == "root_domain") next; if ($1 != "") known[tolower($1)] = 1; next }
-                                { if (!(tolower($0) in known)) print }' "$_known_tsv" dnsgen_permutations.txt > dnsgen_permutations.new \
-                        && mv dnsgen_permutations.new dnsgen_permutations.txt
-                    _after_perm=$(wc -l < dnsgen_permutations.txt 2>/dev/null | tr -d ' ')
-                    if [[ "${_before_perm:-0}" -gt "${_after_perm:-0}" ]]; then
-                        log_info "  dnsgen: skipped $(( _before_perm - _after_perm )) permutation(s) already in the canonical dataset"
-                    fi
-                    perm_count=$_after_perm
-                    if (( perm_count == 0 )); then
-                        : > dnsgen_results.txt
-                    fi
-                fi
-                if (( perm_count > 0 )); then
-                    _resolve_timeout=$(_dnsx_scaled_cap "$perm_count")
-                fi
 
                 local _perm_rc=0
                 # -auto-wildcard filters wildcard answers; -wd (the old flag)

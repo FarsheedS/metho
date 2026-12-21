@@ -66,6 +66,7 @@ t "apex survives set -u with the override unset" "example.co.uk" "$(bash -c 'set
 # The fallback list is pruned to suffixes the Public Suffix List actually
 # lists, so without the gem the answer matches the gem's.
 t "apex fallback: com.ve is a public suffix" "example.com.ve" "$(_METHO_APEX_USE_PSL=0 registrable_apex www.example.com.ve)"
+t "apex fallback lowercases its input" "example.co.uk" "$(_METHO_APEX_USE_PSL=0 registrable_apex WWW.EXAMPLE.CO.UK)"
 t "apex fallback agrees with the PSL on co.kr" "mcdonalds.co.kr" "$(_METHO_APEX_USE_PSL=0 registrable_apex www.mcdonalds.co.kr)"
 t "apex fallback: unknown suffix falls back to the last two labels" "example.zz" "$(_METHO_APEX_USE_PSL=0 registrable_apex www.example.zz)"
 
@@ -366,7 +367,7 @@ print(1 if ok else 0)")"
 # Response cache: only complete positive answers are cached, for at most their
 # TTL and DOH_CACHE_TTL (45s). A cached response is re-labelled with the
 # caller's query ID. Zero TTL / disabled max = not cached.
-t "proxy cache: caches an AD-flagged positive answer for its TTL" "120" "$(python3 -c "
+t "proxy cache: caches a positive answer for its TTL" "120" "$(python3 -c "
 import sys, struct
 sys.path.insert(0, '${SCRIPT_DIR}/lib')
 import doh_proxy
@@ -388,6 +389,40 @@ import doh_proxy
 q = doh_proxy.build_query('example.com')
 resp = struct.pack('>HHHHHH', 0x1234, 0x81A0, 1, 1, 0, 0) + q[12:] + b'\xc0\x0c' + struct.pack('>HHIH', 1, 1, 120, 4) + b'\x01\x02\x03\x04'
 print(int(doh_proxy.cache_ttl(resp, 0)))")"
+t "proxy cache: EDNS0 OPT (TTL 0) in additional does not disable caching" "300" "$(python3 -c "
+import sys, struct
+sys.path.insert(0, '${SCRIPT_DIR}/lib')
+import doh_proxy
+q = doh_proxy.build_query('example.com')
+hdr = struct.pack('>HHHHHH', 0x1234, 0x81A0, 1, 1, 0, 1)   # ar=1: OPT
+ans = b'\xc0\x0c' + struct.pack('>HHIH', 1, 1, 300, 4) + b'\x01\x02\x03\x04'
+opt = b'\x00' + struct.pack('>HHIH', 41, 4096, 0, 0)          # root name, type OPT, TTL 0
+resp = hdr + q[12:] + ans + opt
+print(int(doh_proxy.cache_ttl(resp, 300)))")"
+t "proxy cache: answer whose RDLENGTH runs past the packet is not cached" "0" "$(python3 -c "
+import sys, struct
+sys.path.insert(0, '${SCRIPT_DIR}/lib')
+import doh_proxy
+q = doh_proxy.build_query('example.com')
+resp = struct.pack('>HHHHHH', 0x1234, 0x81A0, 1, 1, 0, 0) + q[12:] + b'\xc0\x0c' + struct.pack('>HHIH', 1, 1, 300, 50) + b'\x01\x02\x03\x04'
+print(int(doh_proxy.cache_ttl(resp, 300)))")"
+t "proxy cache: answer count larger than the records present is not cached" "0" "$(python3 -c "
+import sys, struct
+sys.path.insert(0, '${SCRIPT_DIR}/lib')
+import doh_proxy
+q = doh_proxy.build_query('example.com')
+resp = struct.pack('>HHHHHH', 0x1234, 0x81A0, 1, 2, 0, 0) + q[12:] + b'\xc0\x0c' + struct.pack('>HHIH', 1, 1, 300, 4) + b'\x01\x02\x03\x04'
+print(int(doh_proxy.cache_ttl(resp, 300)))")"
+t "proxy cache: a query with RD cleared does not hit an RD=1 entry" "0" "$(python3 -c "
+import sys, struct
+sys.path.insert(0, '${SCRIPT_DIR}/lib')
+import doh_proxy
+p = doh_proxy.DohProxy(['https://x/dns-query'], threads=1, timeout=1, verbose=False)
+q1 = doh_proxy.build_query('example.com')
+resp = struct.pack('>HHHHHH', 0x1234, 0x81A0, 1, 1, 0, 0) + q1[12:] + b'\xc0\x0c' + struct.pack('>HHIH', 1, 1, 300, 4) + b'\x01\x02\x03\x04'
+p._cache_put(q1, resp)
+q2 = bytearray(q1); q2[2] = 0x00   # RD cleared
+print(1 if p._cache_get(bytes(q2)) is not None else 0)")"
 t "proxy cache: empty answer (no records) never cached" "0" "$(python3 -c "
 import sys, struct
 sys.path.insert(0, '${SCRIPT_DIR}/lib')
@@ -490,6 +525,10 @@ fi
 # of the lists got no answer at all (a timeout), which is the distinction.
 if [[ " $* " == *" -resp "* && " $* " != *" -a "* ]]; then
     # The secondary status pass is not logged as a queried pass.
+    if [[ "${FAKE_DNSX_STATUS_FAIL:-0}" == "1" ]]; then
+        echo "[WRN] $(grep -c . <<<"$input") domains failed to resolve (status pass unreachable)" >&2
+        exit 0
+    fi
     for h in ${FAKE_DNSX_A:-} ${FAKE_DNSX_ADDR:-} ${FAKE_DNSX_CNAME:-} ${FAKE_DNSX_NOANSWER:-} ${FAKE_DNSX_NX:-} ${FAKE_DNSX_SERVFAIL:-} ${FAKE_DNSX_REFUSED:-} ${FAKE_DNSX_A_ONLY_STATUS:-}; do
         h="${h%%=*}"
         grep -qx -- "$h" <<<"$input" || continue
@@ -854,6 +893,39 @@ printf '{"host":"r-stale.example.com","status_code":"NOERROR"}\n' > "${CANONICAL
 FAKE_DNSX_A="" canonical_dns_resolve_pending > /dev/null 2>&1
 t "stale .status from a killed pass is ignored" "timeout" "$(_cds r-stale.example.com)"
 t "no .status file is left behind" "0" "$(ls "${CANONICAL_DNS_TSV}.pending_dnsx".status 2>/dev/null | wc -l | tr -d ' ')"
+t "no .status.stderr file is left behind" "0" "$(ls "${CANONICAL_DNS_TSV}.pending_dnsx".status.stderr 2>/dev/null | wc -l | tr -d ' ')"
+# A failing status pass must not poison the DNS-health signal: its dnsx warnings
+# go to its own stderr and are never read as "the resolver is unreachable".
+{ for i in $(seq 1 22); do echo "hs${i}.example.com"; done; } > "$W2/in-hs.txt"
+canonical_dns_add_sources "test" "$W2/in-hs.txt" "example.com" > /dev/null
+METHO_DNS_WORKING=0
+FAKE_DNSX_A="$(tr '\n' ' ' < "$W2/in-hs.txt")" FAKE_DNSX_NX="" FAKE_DNSX_STATUS_FAIL=1 \
+    canonical_dns_resolve_pending > /dev/null 2>&1
+t "status-pass failure leaves the resolved rows resolved" "22" \
+  "$(awk -F'\t' '$1 ~ /^hs[0-9]+\.example\.com$/ && $7=="resolved"{c++} END{print c+0}' "$CANONICAL_DNS_TSV")"
+t "status-pass failure does not mark the transport unhealthy" "1" "$METHO_DNS_WORKING"
+unset METHO_DNS_WORKING
+# Primary pass silent, status pass answered with an address: the address is kept.
+printf 'st-only.example.com\n' > "$W2/in-st.txt"
+canonical_dns_add_sources "test" "$W2/in-st.txt" "example.com" > /dev/null
+FAKE_DNSX_A="" FAKE_DNSX_A_ONLY_STATUS="st-only.example.com" canonical_dns_resolve_pending > /dev/null 2>&1
+t "status-pass address recovered when the primary pass produced nothing" "resolved" "$(_cds st-only.example.com)"
+t "the recovered address is recorded" "93.184.216.34" "$(awk -F'\t' '$1=="st-only.example.com"{print $4}' "$CANONICAL_DNS_TSV")"
+t "status_records temp file is cleaned up" "0" "$(ls "${CANONICAL_DNS_TSV}.status_records" 2>/dev/null | wc -l | tr -d ' ')"
+# A fresh all-NXDOMAIN batch is settled, not broken DNS: the breaker inputs
+# (resolved=0 and timeout>=5) must not both be true for it.
+NXW="$(mktemp -d)"; _cds_save_nxb="$CANONICAL_DNS_TSV"
+OUTPUT_DIR="$NXW"; CANONICAL_DNS_TSV="$NXW/canonical_dns.tsv"
+init_canonical_dns
+printf 'nxb1.example.com\nnxb2.example.com\nnxb3.example.com\nnxb4.example.com\nnxb5.example.com\n' > "$NXW/in.txt"
+canonical_dns_add_sources "test" "$NXW/in.txt" "example.com" > /dev/null
+FAKE_DNSX_A="" FAKE_DNSX_NX="nxb1.example.com nxb2.example.com nxb3.example.com nxb4.example.com nxb5.example.com" \
+    canonical_dns_resolve_pending > /dev/null 2>&1
+t "an answered-empty batch counts as settled, not as unresolved timeouts" "0" "${CANONICAL_LAST_TIMEOUT:-x}"
+t "an answered-empty batch is nxdomain/no_records" "5" \
+  "$(awk -F'\t' '$1 ~ /^nxb[0-9]\.example\.com$/ && ($7=="nxdomain" || $7=="no_records"){c++} END{print c+0}' "$CANONICAL_DNS_TSV")"
+OUTPUT_DIR="$W2"; CANONICAL_DNS_TSV="$_cds_save_nxb"
+rm -rf "$NXW"
 
 # A row whose only address was stripped as reserved is a private-address record
 # even when it also carries a CNAME. The old guard also required an empty CNAME
