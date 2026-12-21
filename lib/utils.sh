@@ -644,12 +644,12 @@ filter_in_scope_hostnames() {
 # target scope actually contains (co.uk, com.tr, co.za, co.tz, co.ke, co.mz,
 # co.ls, com.eg, ...) plus common extras. Single-label TLDs fall through to
 # last-two-labels. Callers still filter results to the exact in-scope host.
-_METHO_MULTI_SUFFIXES=" co.uk org.uk gov.uk ac.uk me.uk com.tr net.tr org.tr gov.tr co.za org.za co.tz co.ke co.mz com.mz co.ls com.eg net.eg co.nz com.au net.au org.au co.in co.id com.br com.mx co.jp com.sg com.my co.kr or.kr com.cn net.cn org.cn gov.cn co.th or.th ac.th com.co com.ph com.pk com.tt com.tw com.uy com.ve co.cr com.ar com.pe com.ec com.py com.bo com.do com.gt com.sv com.hn com.ni com.pa co.ve net.pe org.pe com.pt co.il org.il com.hk com.mo co.ma com.ng co.ug co.zw co.bw co.ao co.ve com.kw com.qa com.bh com.om com.lb com.jo com.sa com.ae net.sa org.sa com.cy com.mt com.gr com.pl co.at or.at com.ru com.ua com.by com.kz com.uz com.ge com.az com.am com.ro com.hr com.si com.sk com.hu com.cz com.bg com.rs com.ba com.mk com.al com.ee com.lv com.lt com.fi com.se com.no com.dk com.is com.ie com.be com.fr com.de com.es com.it com.nl com.lu com.ch com.at com.li "
-# Registrable apex of a hostname. The suffix list above covers the common
-# multi-label public suffixes; the public_suffix gem (installed in the image
-# for CeWL) is used when present, so a suffix the list misses (mcdonalds.co.kr,
-# mcdonalds.com.cn, ...) still yields the registrable domain instead of a label
-# that crt.name rejects with HTTP 400.
+_METHO_MULTI_SUFFIXES=" ac.th ac.uk co.ao co.at co.bw co.cr co.id co.il co.in co.jp co.ke co.kr co.ls co.ma co.mz co.nz co.th co.tz co.ug co.uk co.ve co.za co.zw com.al com.am com.ar com.au com.az com.ba com.bh com.bo com.br com.by com.cn com.co com.cy com.de com.do com.ec com.ee com.eg com.es com.fr com.ge com.gr com.gt com.hk com.hn com.hr com.jo com.kw com.kz com.lb com.lv com.mk com.mo com.mt com.mx com.my com.ng com.ni com.om com.pa com.pe com.ph com.pk com.pl com.pt com.py com.qa com.ro com.ru com.sa com.se com.sg com.sv com.tr com.tt com.tw com.ua com.uy com.uz com.ve gov.cn gov.tr gov.uk me.uk net.au net.cn net.eg net.pe net.sa net.tr or.at or.kr or.th org.au org.cn org.il org.pe org.sa org.tr org.uk org.za "
+# Registrable apex of a hostname. The public_suffix gem (installed in the image
+# with CeWL) is authoritative and used when present; the suffix list above is a
+# fallback for hosts without it, limited to suffixes the Public Suffix List
+# actually lists as public suffixes (validated against the gem). crt.name's
+# ?apex= expects the registrable domain and answers HTTP 400 for a deeper name.
 _registrable_apex_psl() {
     command -v ruby &>/dev/null || return 1
     local out
@@ -661,7 +661,7 @@ _registrable_apex_psl() {
 registrable_apex() {
     local host="${1%.}"
     local _psl
-    if [[ "$_METHO_APEX_USE_PSL:-1" != "0" ]] && _psl=$(_registrable_apex_psl "$host"); then
+    if [[ "${_METHO_APEX_USE_PSL:-1}" != "0" ]] && _psl=$(_registrable_apex_psl "$host"); then
         printf '%s\n' "$_psl"
         return
     fi
@@ -1375,9 +1375,9 @@ parse_args() {
                 echo "                            (aggregate across parallel domain workers). Default: 5"
                 echo "                            dnsx uses --dns-rate-limit; port scans use --port-scan-rate"
                 echo "  --httpx-threads N         httpx threads per process (default: 150, hard maximum"
-                echo "                            ${HTTPX_THREADS_MAX}). Capped to the effective per-process rate"
-                echo "                            so low rate limits do not burst; values above the maximum"
-                echo "                            are clamped and reported, not honoured silently."
+                echo "                            ${HTTPX_THREADS_MAX}). On DoH capped to HTTPX_THREADS_DOH; the"
+                echo "                            rate limit paces requests. Values above the maximum are"
+                echo "                            clamped and reported, not honoured silently."
                 echo "  --cewl-max-hosts N        Max live hosts CeWL may crawl for the brute-force"
                 echo "                            wordlist (default: 300; 0=unlimited)"
                 echo "  --crawl-max-hosts N       Max live hosts Katana/SubDomainizer may crawl"
@@ -2008,7 +2008,6 @@ httpx_probe() {
     # the shared proxy pool. Widen the timeout and cap concurrency on DoH only.
     local _httpx_timeout _httpx_threads
     _httpx_timeout=$(_httpx_probe_timeout "$_httpx_on_doh")
-    _httpx_threads=$(_httpx_probe_threads "$_httpx_on_doh")
     # Threads are deliberately NOT clipped to the rate any more. Threads bound
     # how many requests can be in flight; the rate limit (-rate-limit) bounds
     # how fast they leave, and httpx paces every request through it. Clipping

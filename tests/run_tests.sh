@@ -33,6 +33,9 @@ source "${SCRIPT_DIR}/lib/phase3.sh"
 source "${SCRIPT_DIR}/lib/phase2.sh"
 source "${SCRIPT_DIR}/lib/consolidate.sh"
 source "${SCRIPT_DIR}/lib/results.sh"
+# Pure helpers only (the dnsgen ranking, the brute-log salvage); phase1.sh defines
+# functions and runs nothing at source time.
+source "${SCRIPT_DIR}/lib/phase1.sh"
 
 PASS=0 FAIL=0
 t() { # t <name> <expected> <actual>
@@ -56,6 +59,48 @@ t "apex: co.kr suffix (was a country domain HTTP 400)" "mcdonalds.co.kr" "$(regi
 t "apex: com.cn suffix"                 "mcdonalds.com.cn" "$(registrable_apex 'mcdonalds.com.cn')"
 t "apex: list-only mode (no gem)"       "mcdonalds.co.kr" "$(_METHO_APEX_USE_PSL=0 registrable_apex 'www.mcdonalds.co.kr')"
 t "apex: single label passes through"   "localhost"       "$(registrable_apex 'localhost')"
+
+# registrable_apex runs under `set -euo pipefail` in real runs: an unset
+# override variable used to abort it (and the whole run) with "unbound variable".
+t "apex survives set -u with the override unset" "example.co.uk" "$(bash -c 'set -euo pipefail; unset _METHO_APEX_USE_PSL; source "'"${SCRIPT_DIR}"'/lib/utils.sh" >/dev/null 2>&1; registrable_apex a.example.co.uk' 2>/dev/null)"
+# The fallback list is pruned to suffixes the Public Suffix List actually
+# lists, so without the gem the answer matches the gem's.
+t "apex fallback: com.ve is a public suffix" "example.com.ve" "$(_METHO_APEX_USE_PSL=0 registrable_apex www.example.com.ve)"
+t "apex fallback agrees with the PSL on co.kr" "mcdonalds.co.kr" "$(_METHO_APEX_USE_PSL=0 registrable_apex www.mcdonalds.co.kr)"
+t "apex fallback: unknown suffix falls back to the last two labels" "example.zz" "$(_METHO_APEX_USE_PSL=0 registrable_apex www.example.zz)"
+
+# ── dnsgen ranking + cap ──
+DGMP="$(mktemp -d)"
+printf 'api.mcdonalds.com\nstaging.mcdonalds.com\ndev.mcdonalds.com\n' > "$DGMP/seeds.txt"
+{
+  echo "beta.mcdonalds.com"
+  echo "portal.mcdonalds.com"
+  echo "staging-api2.mcdonalds.com"
+  echo "dev-staging.mcdonalds.com"
+  echo "api.staging.dev.mcdonalds.com"
+  echo "staging.api.dev.mcdonalds.com"
+  echo "dev.api.staging.mcdonalds.com"
+} > "$DGMP/perms.txt"
+# Cap sized to fit exactly the three single-new-label names (25+27+19 = 71 bytes),
+# not the recombinations of seed labels.
+dg_dropped=$(_dnsgen_rank_cap "$DGMP/perms.txt" "$DGMP/seeds.txt" 72)
+t "dnsgen rank: single-word names are kept" "1" "$(grep -c '^beta\.mcdonalds\.com$' "$DGMP/perms.txt")"
+t "dnsgen rank: a word added to a seed label is kept" "1" "$(grep -c '^dev-staging\.mcdonalds\.com$' "$DGMP/perms.txt")"
+t "dnsgen rank: recombinations of seed labels are dropped first" "0" "$(grep -c 'staging\.dev\.mcdonalds\.com$' "$DGMP/perms.txt" || true)"
+t "dnsgen rank: dropped count reported" "4" "$dg_dropped"
+t "dnsgen rank: output fits the cap" "1" "$([[ $(wc -c < "$DGMP/perms.txt") -le 72 ]] && echo 1 || echo 0)"
+rm -rf "$DGMP"
+
+# ── brute-force debug-log salvage ──
+SALV="$(mktemp -d)"
+printf 'web.mcdonalds.it\n[WRN] 3 domains failed to resolve\nwifi.mcdonalds.it\nother.example.com\nnot a host\nsub.mcdonalds.it.\n' > "$SALV/bruteforce.debug.log"
+salv_out=$(awk -v d="mcdonalds.it" '
+    { h = tolower($1); sub(/\.$/, "", h) }
+    h ~ /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/ &&
+    (h == tolower(d) || substr(h, length(h) - length(d)) == "." tolower(d)) { print h }
+' "$SALV/bruteforce.debug.log" | sort -u | tr '\n' ' ')
+t "brute salvage keeps in-domain hostnames only, drops warnings and other domains" "sub.mcdonalds.it web.mcdonalds.it wifi.mcdonalds.it " "$salv_out"
+rm -rf "$SALV"
 
 # ── normalize_hostname ──
 t "normalize wildcard+case+dot" "foo.com" "$(normalize_hostname '*.Foo.com.')"
@@ -283,9 +328,8 @@ ok = (len(q) == 29
       and q[-4:] == b'\x00\x01\x00\x01')
 print(1 if ok else 0)")"
 # Response cache: only complete positive answers are cached, for at most their
-# TTL (bounded), and only when the resolver says it served them from its own
-# cache (AD bit) unless DOH_CACHE_FRESH_ONLY=0. A cached response is re-labelled
-# with the caller's query ID.
+# TTL and DOH_CACHE_TTL (45s). A cached response is re-labelled with the
+# caller's query ID. Zero TTL / disabled max = not cached.
 t "proxy cache: caches an AD-flagged positive answer for its TTL" "120" "$(python3 -c "
 import sys, struct
 sys.path.insert(0, '${SCRIPT_DIR}/lib')
@@ -301,6 +345,13 @@ import doh_proxy
 q = doh_proxy.build_query('example.com')
 resp = struct.pack('>HHHHHH', 0x1234, 0x81A0, 1, 1, 0, 0) + q[12:] + b'\xc0\x0c' + struct.pack('>HHIH', 1, 1, 120, 4) + b'\x01\x02\x03\x04'
 print(int(doh_proxy.cache_ttl(resp, 30)))")"
+t "proxy cache: zero max TTL means not cached" "0" "$(python3 -c "
+import sys, struct
+sys.path.insert(0, '${SCRIPT_DIR}/lib')
+import doh_proxy
+q = doh_proxy.build_query('example.com')
+resp = struct.pack('>HHHHHH', 0x1234, 0x81A0, 1, 1, 0, 0) + q[12:] + b'\xc0\x0c' + struct.pack('>HHIH', 1, 1, 120, 4) + b'\x01\x02\x03\x04'
+print(int(doh_proxy.cache_ttl(resp, 0)))")"
 t "proxy cache: empty answer (no records) never cached" "0" "$(python3 -c "
 import sys, struct
 sys.path.insert(0, '${SCRIPT_DIR}/lib')
@@ -403,11 +454,17 @@ fi
 # of the lists got no answer at all (a timeout), which is the distinction.
 if [[ " $* " == *" -resp "* && " $* " != *" -a "* ]]; then
     # The secondary status pass is not logged as a queried pass.
-    for h in ${FAKE_DNSX_A:-} ${FAKE_DNSX_ADDR:-} ${FAKE_DNSX_CNAME:-} ${FAKE_DNSX_NOANSWER:-} ${FAKE_DNSX_NX:-}; do
+    for h in ${FAKE_DNSX_A:-} ${FAKE_DNSX_ADDR:-} ${FAKE_DNSX_CNAME:-} ${FAKE_DNSX_NOANSWER:-} ${FAKE_DNSX_NX:-} ${FAKE_DNSX_SERVFAIL:-} ${FAKE_DNSX_REFUSED:-} ${FAKE_DNSX_A_ONLY_STATUS:-}; do
         h="${h%%=*}"
         grep -qx -- "$h" <<<"$input" || continue
         if [[ " ${FAKE_DNSX_NX:-} " == *" $h "* ]]; then
             printf '{"host":"%s","status_code":"NXDOMAIN","status_code_raw":3}\n' "$h"
+        elif [[ " ${FAKE_DNSX_SERVFAIL:-} " == *" $h "* ]]; then
+            printf '{"host":"%s","status_code":"SERVFAIL","status_code_raw":2}\n' "$h"
+        elif [[ " ${FAKE_DNSX_REFUSED:-} " == *" $h "* ]]; then
+            printf '{"host":"%s","status_code":"REFUSED","status_code_raw":5}\n' "$h"
+        elif [[ " ${FAKE_DNSX_A:-} " == *" $h "* || " ${FAKE_DNSX_A_ONLY_STATUS:-} " == *" $h "* ]]; then
+            printf '{"host":"%s","a":["93.184.216.34"],"status_code":"NOERROR","status_code_raw":0}\n' "$h"
         else
             printf '{"host":"%s","status_code":"NOERROR","status_code_raw":0}\n' "$h"
         fi
@@ -709,7 +766,7 @@ t "escalation loses no rows" "1" "$(awk -F'\t' '$1=="f3.example.com"{print $7}' 
 # belongs in the probe set (one cannot answer; the other is a takeover
 # candidate that belongs in a report).
 _cds() { awk -F'\t' -v h="$1" '$1==h{print $7}' "$CANONICAL_DNS_TSV"; }
-printf 'r-addr.example.com\nr-cname.example.com\nr-dead.example.com\nr-empty.example.com\nr-silent.example.com\n' > "$W2/in-rc.txt"
+printf 'r-addr.example.com\nr-cname.example.com\nr-dead.example.com\nr-empty.example.com\nr-silent.example.com\nr-sf.example.com\nr-ref.example.com\nr-staton.example.com\n' > "$W2/in-rc.txt"
 canonical_dns_add_sources "test" "$W2/in-rc.txt" "example.com" > /dev/null
 # r-dead: the resolver answers NXDOMAIN. r-empty: the resolver answers NOERROR
 # with no records at all — the answer Google DoH gives for a nonexistent name
@@ -719,6 +776,9 @@ FAKE_DNSX_ADDR="r-addr.example.com=93.184.216.34" \
 FAKE_DNSX_CNAME="r-cname.example.com=gone.eu-central-1.elb.amazonaws.com" \
 FAKE_DNSX_NX="r-dead.example.com" \
 FAKE_DNSX_NOANSWER="r-empty.example.com" \
+FAKE_DNSX_SERVFAIL="r-sf.example.com" \
+FAKE_DNSX_REFUSED="r-ref.example.com" \
+FAKE_DNSX_A_ONLY_STATUS="r-staton.example.com" \
     canonical_dns_resolve_pending > /dev/null 2>&1
 
 t "host with an address is resolved"          "resolved"    "$(_cds r-addr.example.com)"
@@ -732,6 +792,32 @@ t "answerer says NOERROR with no records: no_records (not a timeout)" "no_record
 t "no answer at all stays timeout"             "timeout"     "$(_cds r-silent.example.com)"
 t "no_records is excluded from the probe set" "0" \
   "$(canonical_dns_extract_resolved | awk '$0=="r-empty.example.com"{c++} END{print c+0}')"
+t "SERVFAIL proves nothing: stays timeout (retried)" "timeout" "$(_cds r-sf.example.com)"
+t "REFUSED proves nothing: stays timeout (retried)"  "timeout" "$(_cds r-ref.example.com)"
+t "an address the status pass received is kept as resolved" "resolved" "$(_cds r-staton.example.com)"
+t "the salvaged address is recorded" "93.184.216.34" \
+  "$(awk -F'\t' '$1=="r-staton.example.com"{print $4}' "$CANONICAL_DNS_TSV")"
+# include_timeouts retries rows that are in "timeout": a status answer on a retry
+# must settle them too (else they stay timeout for ever).
+printf 'r-retry-nx.example.com\nr-retry-empty.example.com\nr-retry-sf.example.com\n' > "$W2/in-rc2.txt"
+canonical_dns_add_sources "test" "$W2/in-rc2.txt" "example.com" > /dev/null
+FAKE_DNSX_NX="" canonical_dns_resolve_pending > /dev/null 2>&1
+t "retry fixture starts as timeout" "timeout" "$(_cds r-retry-nx.example.com)"
+FAKE_DNSX_NOANSWER="r-retry-empty.example.com" \
+FAKE_DNSX_SERVFAIL="r-retry-sf.example.com" \
+FAKE_DNSX_NX="r-retry-nx.example.com" METHO_DNS_WORKING=1 \
+    canonical_dns_resolve_pending include_timeouts > /dev/null 2>&1
+unset METHO_DNS_WORKING
+t "a retry answered NXDOMAIN settles as nxdomain"      "nxdomain"   "$(_cds r-retry-nx.example.com)"
+t "a retry answered NOERROR-empty settles as no_records" "no_records" "$(_cds r-retry-empty.example.com)"
+t "a retry answered SERVFAIL stays timeout"           "timeout"    "$(_cds r-retry-sf.example.com)"
+# A stale .status file from a killed pass must not label a host that never answered.
+printf 'r-stale.example.com\n' > "$W2/in-rc3.txt"
+canonical_dns_add_sources "test" "$W2/in-rc3.txt" "example.com" > /dev/null
+printf '{"host":"r-stale.example.com","status_code":"NOERROR"}\n' > "${CANONICAL_DNS_TSV}.pending_dnsx.status"
+FAKE_DNSX_A="" canonical_dns_resolve_pending > /dev/null 2>&1
+t "stale .status from a killed pass is ignored" "timeout" "$(_cds r-stale.example.com)"
+t "no .status file is left behind" "0" "$(ls "${CANONICAL_DNS_TSV}.pending_dnsx".status 2>/dev/null | wc -l | tr -d ' ')"
 
 # A row whose only address was stripped as reserved is a private-address record
 # even when it also carries a CNAME. The old guard also required an empty CNAME

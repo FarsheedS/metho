@@ -196,7 +196,7 @@ canonical_dns_add_sources() {
                     # for when a name is genuinely expected to have come back
                     # (a decommissioned hostname reused for a new service) and
                     # one extra resolution pass is worth paying for.
-                    if (nrecheck == "1" && ($7 == "nxdomain" || $7 == "bogon" || $7 == "cname_only")) $7 = "pending"
+                    if (nrecheck == "1" && ($7 == "nxdomain" || $7 == "no_records" || $7 == "bogon" || $7 == "cname_only")) $7 = "pending"
                     updated++
                 }
                 print
@@ -225,14 +225,26 @@ canonical_dns_add_sources() {
 }
 
 # ── Run one dnsx resolution pass ───────────────────────────────────────────────
-# _dnsx_resolve_to <input_file> <output_json> <resolver_spec> <wall_clock_cap>
+# _dnsx_resolve_to <input_file> <output_json> <resolver_spec> <wall_clock_cap> [with_status]
 #
 # Appends JSONL to <output_json> and diagnostics to <output_json>.stderr. The
 # caller is responsible for truncating both before the first pass of a batch.
 # Shared by the primary pass and every fallback so the flags can never drift
 # apart between them.
+#
+# with_status (default 1): after the resolve pass, a second status-only pass
+# (`dnsx -resp -json`, no record-type flags) asks the resolver for the reply
+# status of every name. With -a -aaaa -cname a name that has no such record
+# produces NO line at all — indistinguishable from a timeout in the JSON above.
+# The status pass emits a line with status_code for every name the resolver
+# ANSWERED: NOERROR (with a record, or empty — a resolver's way of saying
+# "nothing exists here", Google DoH does this for empty zones) or NXDOMAIN. No
+# line means the resolver never replied — a real timeout. SERVFAIL / REFUSED /
+# FORMERR prove nothing about existence and are ignored (the name stays
+# timeout). A caller that does not consume the `.status` file (the takeover
+# check) passes 0 to skip it.
 _dnsx_resolve_to() {
-    local input="$1" out="$2" resolver="$3" cap="$4"
+    local input="$1" out="$2" resolver="$3" cap="$4" with_status="${5:-1}"
     local rc=0
     cat "$input" | timeout "$cap" dnsx \
         -silent -a -aaaa -cname -json \
@@ -242,15 +254,14 @@ _dnsx_resolve_to() {
         -t "$(_dnsx_threads)" \
         -rl "$(_dnsx_rate_limit)" \
         2>>"${out}.stderr" >> "$out" || rc=$?
-    # A second, status-only view of the same batch (-resp, no record-type
-    # flags). With -a -aaaa -cname a name that has no such record produces NO
-    # line at all — indistinguishable from a timeout in the JSON above. The
-    # status pass emits a line with status_code for every name the resolver
-    # ANSWERED: "NOERROR" with no records (a resolver's way of saying "nothing
-    # exists here", Google DoH does this for empty zones) or "NXDOMAIN". No
-    # line means the resolver never replied — a real timeout. The merge below
-    # turns these into no_records / nxdomain. The proxy's answer cache makes
-    # the repeat queries free when they land within its lifetime.
+    [[ "$with_status" == "1" ]] || return "$rc"
+    if _was_capped "$rc"; then
+        # The resolve pass already spent the whole budget: a status pass now
+        # would double the wall-clock spent on a batch that is already partial.
+        _record_truncation "${domain:-all}" "dnsx-status" "skipped: the resolve pass hit its ${cap}s cap — unclassified names stay 'timeout'"
+        return "$rc"
+    fi
+    local _st_rc=0
     timeout "$cap" dnsx \
         -silent -resp -json \
         -retry 1 \
@@ -258,7 +269,11 @@ _dnsx_resolve_to() {
         -timeout "$(_dnsx_query_timeout)" \
         -t "$(_dnsx_threads)" \
         -rl "$(_dnsx_rate_limit)" \
-        < "$input" 2>>"${out}.stderr" >> "${out}.status" || true
+        < "$input" 2>>"${out}.stderr" >> "${out}.status" || _st_rc=$?
+    if _was_capped "$_st_rc"; then
+        _record_truncation "${domain:-all}" "dnsx-status" "hit its ${cap}s cap — answer statuses are partial for this batch"
+        log_warn "Canonical DNS: status pass was KILLED at its ${cap}s cap — unclassified names stay 'timeout'"
+    fi
     return "$rc"
 }
 
@@ -445,6 +460,7 @@ canonical_dns_resolve_pending() {
     local _primary="${RESOLVERS_FILE:-/opt/scripts/wordlists/resolvers.txt}"
     : > "$dnsx_json"
     : > "${dnsx_json}.stderr"
+    : > "${dnsx_json}.status"
     local _resolve_rc=0
     _dnsx_resolve_to "$pending_file" "$dnsx_json" "$_primary" "$eff_timeout" || _resolve_rc=$?
     if _was_capped "$_resolve_rc"; then
@@ -551,35 +567,49 @@ canonical_dns_resolve_pending() {
     # TSV once per dnsx JSON line (O(N×M) full-file rewrites — tens of
     # minutes on a large corpus). jq pre-parses the JSONL ONCE into a flat
     # host\tA\tAAAA\tCNAME\tstatus map; awk then joins in one pass.
-    # Hosts the status pass found the resolver ANSWERED (any line with a
-    # status_code that produced no A/AAAA/CNAME): the resolver replied, there is
-    # nothing at this name. They become "no_records", not "timeout".
+    # What the status pass proved, per host:
+    #   NXDOMAIN                -> "nxdomain"   (settled; labelled now instead of
+    #                                             waiting for the later rcode pass)
+    #   NOERROR, no records     -> "no_records" (asked, resolver says nothing is
+    #                                             there — settled like nxdomain)
+    #   NOERROR with an A       -> the address is merged like a resolve-pass hit
+    #   SERVFAIL / REFUSED / .. -> nothing is proven; the host stays "timeout"
+    # Partial/garbled JSONL lines (a killed pass) are skipped individually.
     local answered_map="${tsv}.answered_map"
-    : > "$answered_map"
     local nx_map_status="${tsv}.nx_map_status"
-    : > "$nx_map_status"
+    local status_records="${tsv}.status_records"
+    : > "$answered_map"; : > "$nx_map_status"; : > "$status_records"
     if [[ -s "${dnsx_json}.status" ]]; then
-        # NXDOMAIN is a settled answer too: label it now instead of waiting for the
-        # later rcode pass (which on a NOERROR-for-everything resolver never fires).
-        jq -r 'select((.status_code // "") == "NXDOMAIN") | .host | ascii_downcase | sub("^[*][.]"; "") | sub("[.]$"; "")' \
-            "${dnsx_json}.status" 2>/dev/null | sort -u > "$nx_map_status" || : > "$nx_map_status"
-        jq -r 'select((.status_code // "") != "" and (.status_code // "") != "NXDOMAIN") | .host | ascii_downcase | sub("^[*][.]"; "") | sub("[.]$"; "")' \
-            "${dnsx_json}.status" 2>/dev/null | sort -u > "$answered_map" || : > "$answered_map"
+        local _st_read='fromjson? | select(type == "object")'
+        local _st_norm='(.host // "") | ascii_downcase | sub("^[*][.]"; "") | sub("[.]$"; "")'
+        jq -R -r "${_st_read} | select((.status_code // \"\") == \"NXDOMAIN\") | ${_st_norm}" \
+            "${dnsx_json}.status" 2>/dev/null | grep -v '^$' | sort -u > "$nx_map_status" || : > "$nx_map_status"
+        jq -R -r "${_st_read} | select((.status_code // \"\") == \"NOERROR\" and ((.a // []) | length) == 0 and ((.aaaa // []) | length) == 0 and ((.cname // []) | length) == 0) | ${_st_norm}" \
+            "${dnsx_json}.status" 2>/dev/null | grep -v '^$' | sort -u > "$answered_map" || : > "$answered_map"
+        jq -R -r "${_st_read} | select((.status_code // \"\") == \"NOERROR\" and ((.a // []) | length) > 0) | [(${_st_norm}), (.a | join(\";\")), \"\", \"\", \"resolved\"] | @tsv" \
+            "${dnsx_json}.status" 2>/dev/null | grep -v '^$' > "$status_records" || : > "$status_records"
     fi
-    awk -F'\t' -v OFS='\t' -v ANS_FILE="$answered_map" -v NX_FILE="$nx_map_status" '
+    awk -F'\t' -v OFS='\t' -v ANS_FILE="$answered_map" -v NX_FILE="$nx_map_status" -v CNT_FILE="${tsv}.nr_count" '
         BEGIN {
             while ((getline a < ANS_FILE) > 0) if (a != "") answered[a] = 1; close(ANS_FILE)
             while ((getline n < NX_FILE) > 0) if (n != "") nxans[n] = 1; close(NX_FILE)
         }
-        $7 == "pending" { $7 = (($1 in nxans) ? "nxdomain" : (($1 in answered) ? "no_records" : "timeout")) }
+        $7 == "pending" || $7 == "timeout" {
+            if ($1 in nxans) $7 = "nxdomain"
+            else if ($1 in answered) { $7 = "no_records"; nr++ }
+            else if ($7 == "pending") $7 = "timeout"
+        }
         { print }
+        END { print nr + 0 > CNT_FILE }
     ' "$tsv" > "${tsv}.pre_resolve"
     rm -f "$nx_map_status"
-    if [[ -s "$answered_map" ]]; then
-        n_ans=$(wc -l < "$answered_map" | tr -d ' ')
-        log_info "Canonical DNS: ${n_ans}/${pending_count} pending hostname(s) were answered with no address (no_records — the resolver replied; not a timeout)"
+    local n_no_records
+    n_no_records=$(cat "${tsv}.nr_count" 2>/dev/null || echo 0)
+    rm -f "${tsv}.nr_count"
+    if [[ "${n_no_records:-0}" -gt 0 ]]; then
+        log_info "Canonical DNS: ${n_no_records} hostname(s) were answered with no address (no_records — the resolver replied; not a timeout)"
     fi
-    rm -f "$answered_map" "${dnsx_json}.status"
+    rm -f "$answered_map"
 
     if [[ -s "$dnsx_json" ]]; then
         local dnsx_map="${tsv}.dnsx_map"
@@ -617,6 +647,10 @@ canonical_dns_resolve_pending() {
                 else "timeout" end)]
             | @tsv
         ' "$dnsx_json" > "$dnsx_map" 2>/dev/null || : > "$dnsx_map"
+        # Addresses the resolve pass lost (e.g. its query timed out) but the
+        # status pass received on the same name.
+        [[ -s "$status_records" ]] && cat "$status_records" >> "$dnsx_map"
+        rm -f "$status_records"
 
         # Record-bearing count for the health line below. "The transport did
         # not blackhole these hosts" and "these names have records" are
@@ -1222,8 +1256,9 @@ canonical_dns_takeover_check() {
 
     : > "${work}/resolve.json"
     local _tk_rc=0
+    # Status pass not needed here: the takeover check reads records, not rcodes.
     _dnsx_resolve_to "${work}/targets.txt" "${work}/resolve.json" \
-        "${RESOLVERS_FILE:-/opt/scripts/wordlists/resolvers.txt}" "$cap" || _tk_rc=$?
+        "${RESOLVERS_FILE:-/opt/scripts/wordlists/resolvers.txt}" "$cap" 0 || _tk_rc=$?
     if _was_capped "$_tk_rc"; then
         _record_truncation "all" "takeover-check" "resolve pass hit its ${cap}s cap over ${target_count} target(s) — verdicts are partial"
         log_warn "Takeover check: resolve pass KILLED at its ${cap}s cap — verdicts are PARTIAL"
@@ -1315,7 +1350,7 @@ _bogon_merge_global() {
 #   - discovery_sources: union (semicolon-joined, deduped)
 #   - A/AAAA/CNAME: union (semicolon-joined, deduped)
 #   - root_domain: first non-empty wins
-#   - resolution_status: prefer resolved > cname_only > nxdomain > timeout > pending > bogon
+#   - resolution_status: prefer resolved > cname_only > nxdomain > no_records > timeout > pending > bogon
 #
 # Merge rules for httpx_metadata.tsv:
 #   - Group by hostname (column 1)

@@ -3,6 +3,64 @@
 # For each root domain, discovers subdomains via passive enumeration,
 # historical recon, DNS brute force, and web crawling.
 
+# ── dnsgen ranking + byte cap (pure; unit-tested) ─────────────────────────────
+# _dnsgen_rank_cap <permutations_file> <seeds_file> <byte_cap>
+#
+# Rewrites the permutations file in place with the most plausible candidates
+# that fit `cap` bytes and prints how many were dropped. Ranking rewards what a
+# permutation ADDS for a hunter:
+#   * one new label on a seed (staging.mcdonalds.com, dev-api.mcdonalds.com):
+#     the normal way subdomains are named — scored highest;
+#   * a new label that shares a word with a seed label (dev-staging from
+#     staging.mcdonalds.com) — slightly lower;
+#   * a recombination of labels already seen in the seeds (staging.dev.mcdonalds.com)
+#     — lower still, because those names are usually random;
+#   * deeper names below them; shorter names above; ties alphabetical.
+# Seed labels = labels of the seed hostnames plus the words inside them
+# (split on "-" and digits) so "staging" matches a seed "staging-api".
+_dnsgen_rank_cap() {
+    local perm_file="$1" seeds_file="$2" cap="$3"
+    local scored="${perm_file}.scored" kept="${perm_file}.kept" dropped_file="${perm_file}.dropped"
+    awk -v seeds_file="$seeds_file" '
+        BEGIN {
+            while ((getline sd < seeds_file) > 0) {
+                sl = tolower(sd); n = split(sl, p, ".")
+                for (i = 1; i <= n; i++) {
+                    labels[p[i]] = 1
+                    m = split(p[i], w, /[-0-9]+/)
+                    for (j = 1; j <= m; j++) if (length(w[j]) >= 2) words[w[j]] = 1
+                }
+            }
+            close(seeds_file)
+        }
+        {
+            h = tolower($0); n = split(h, p, ".")
+            novel = 0; novel_word = 0; recomb = 0
+            for (i = 1; i <= n; i++) {
+                if (p[i] in labels) { recomb++; continue }
+                novel++
+                m = split(p[i], w, /[-0-9]+/)
+                for (j = 1; j <= m; j++) if (w[j] in words) { novel_word++; break }
+            }
+            if (novel == 1 && recomb > 0) sc = 1000 - (n * 5) + novel_word * 50
+            else if (novel >= 1 && recomb >= 1) sc = 700 - (n * 5) + novel_word * 50
+            else if (novel >= 1) sc = 500 - (n * 5)
+            else sc = 200 - (n * 5) - recomb
+            if (sc < 0) sc = 0
+            printf "%06d\t%s\n", 9999 - sc, h
+        }
+    ' "$perm_file" | LC_ALL=C sort -t "$(printf '\t')" -k1,1n -k2,2 | cut -f2 \
+        | awk -v cap="$cap" '
+            BEGIN { b = 0; d = 0 }
+            { if (b + length($0) + 1 > cap) { d++; next } print; b += length($0) + 1 }
+            END { print d > "/dev/stderr" }
+        ' > "$kept" 2> "$dropped_file"
+    mv "$kept" "$perm_file"
+    local dropped
+    dropped=$(tr -d '[:space:]' < "$dropped_file"); rm -f "$dropped_file" "$scored"
+    printf '%s\n' "${dropped:-0}"
+}
+
 run_phase1() {
     local pdir="${OUTPUT_DIR}/phase1"
     mkdir -p "$pdir"
@@ -659,7 +717,8 @@ WORDBASE
             ' "$bruteforce_log" | sort -u > "$_salvage"
             if [[ -s "$_salvage" ]]; then
                 local _before_n _after_n _salv_n
-                _before_n=$(wc -l < shuffledns_results.txt 2>/dev/null | tr -d ' ')
+                [[ -f shuffledns_results.txt ]] || : > shuffledns_results.txt
+                _before_n=$(wc -l < shuffledns_results.txt | tr -d ' ')
                 cat "$_salvage" >> shuffledns_results.txt
                 sort -u shuffledns_results.txt -o shuffledns_results.txt || true
                 _after_n=$(wc -l < shuffledns_results.txt | tr -d ' ')
@@ -807,71 +866,28 @@ WORDBASE
             local _dg_cap="${DNSGEN_MAX_OUTPUT_BYTES:-524288}"
             local _dg_raw="dnsgen_permutations.raw"
             case $- in *e*) _dg_prev_e=1; set +e;; esac
-            # dnsgen's own output order is arbitrary (hash/set order), so a
-            # byte cut kept an arbitrary slice of the permutations — on a real
-            # run 38 roots were truncated this way. Give the generator headroom
-            # (4x the cap), then rank the complete set: names sharing more
-            # labels with the seeds come first, and the byte cap is applied to
-            # that ranked list. The cap still bounds what gets RESOLVED (the
-            # expensive part); what gets DROPPED is now the least plausible.
-            local _dg_rawcap=$(( _dg_cap * 4 ))
+            # The generator output is streamed in full: dnsgen emits names in a
+            # fixed order (alphabetical in v2), so cutting the stream would keep
+            # an alphabetical slice of the permutations. Rank the complete set,
+            # then apply the byte cap to the ranked list: the cap bounds what
+            # gets RESOLVED (the expensive part); what gets dropped is the least
+            # plausible. DNSGEN_TIMEOUT still bounds the generation time.
             timeout "${DNSGEN_TIMEOUT:-120}" dnsgen dnsgen_input.txt \
-                < /dev/null 2>/dev/null \
-                | head -c "$_dg_rawcap" > "$_dg_raw"
-            _dg_rc=${PIPESTATUS[0]}
+                < /dev/null 2>/dev/null > "$_dg_raw"
+            _dg_rc=$?
             [[ "$_dg_prev_e" == 1 ]] && set -e
             if _was_capped "$_dg_rc"; then
                 _record_truncation "$domain" "dnsgen" "hit its ${DNSGEN_TIMEOUT:-120}s cap — permutations are partial"
                 log_warn "dnsgen was KILLED at its ${DNSGEN_TIMEOUT:-120}s cap — the permutation set is PARTIAL"
             fi
             grep -E '^[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?)+$' \
-                "$_dg_raw" > dnsgen_permutations.txt || : > dnsgen_permutations.txt
-
-            # Drop a possibly-truncated last line ONLY when the raw stream hit
-            # the byte cap (head -c cuts mid-line). Deleting it unconditionally
-            # removed the last valid permutation on every run.
-            local _dg_bytes
-            _dg_bytes=$(wc -c < "$_dg_raw" 2>/dev/null | tr -d '[:space:]')
+                "$_dg_raw" | sort -u > dnsgen_permutations.txt || : > dnsgen_permutations.txt
             rm -f "$_dg_raw"
-            if [[ "${_dg_bytes:-0}" -ge "$_dg_rawcap" ]]; then
-                log_warn "dnsgen produced more than $(( _dg_rawcap / 1024 ))KB of permutations — the generator stream itself was cut"
-                [[ -s dnsgen_permutations.txt ]] && sed -i '$ d' dnsgen_permutations.txt 2>/dev/null || true
-            fi
+
+            # Rank and cap with the helper (unit-tested by tests/run_tests.sh).
             if [[ -s dnsgen_permutations.txt && "$(wc -c < dnsgen_permutations.txt | tr -d ' ')" -gt "$_dg_cap" ]]; then
-                # Rank by label overlap with the seeds (more shared labels = more
-                # plausible), plus a small bonus for novel labels whose words appear
-                # inside seed labels (dev-staging vs staging-dev), then name. Take the
-                # most plausible permutations that fit the byte cap. Deterministic.
                 local _dg_dropped=""
-                awk -v seeds_file="dnsgen_input.txt" '
-                    BEGIN {
-                        while ((getline sd < seeds_file) > 0) {
-                            sl = tolower(sd); n = split(sl, p, ".")
-                            for (i = 1; i <= n; i++) labels[p[i]] = 1
-                        }
-                        close(seeds_file)
-                    }
-                    {
-                        h = tolower($0); n = split(h, p, ".")
-                        shared = 0; novel = ""
-                        for (i = 1; i <= n; i++) { if (p[i] in labels) shared++; else novel = novel " " p[i] }
-                        sc = shared * 100
-                        m = split(novel, w, " ")
-                        for (j = 1; j <= m; j++) {
-                            ww = w[j]
-                            for (lb in labels) if (index("-" lb "-", "-" ww "-")) { sc += 5; break }
-                        }
-                        printf "%06d\t%s\n", 100000 - sc, h
-                    }
-                ' dnsgen_permutations.txt | sort -t "$(printf '\t')" -k1,1n -k2,2 | cut -f2 \
-                    | awk -v cap="$_dg_cap" '
-                        BEGIN { b = 0; d = 0 }
-                        { if (b + length($0) + 1 > cap) { d++; next } print; b += length($0) + 1 }
-                        END { print d > "/dev/stderr" }
-                    ' > dnsgen_permutations.kept 2> dnsgen_permutations.dropped
-                _dg_dropped=$(tr -d '[:space:]' < dnsgen_permutations.dropped)
-                mv dnsgen_permutations.kept dnsgen_permutations.txt
-                rm -f dnsgen_permutations.dropped
+                _dg_dropped=$(_dnsgen_rank_cap dnsgen_permutations.txt dnsgen_input.txt "$_dg_cap")
                 if [[ "${_dg_dropped:-0}" -gt 0 ]]; then
                     _record_truncation "$domain" "dnsgen-output" "candidate list hit DNSGEN_MAX_OUTPUT_BYTES=${_dg_cap} — ${_dg_dropped} least-plausible permutation(s) were not resolved"
                     log_warn "dnsgen output hit its ${_dg_cap}-byte cap after ranking — ${_dg_dropped} least-plausible permutation(s) dropped"
@@ -899,7 +915,7 @@ WORDBASE
                 if [[ -s "$_known_tsv" ]]; then
                     local _before_perm _after_perm
                     _before_perm=$perm_count
-                    awk -F'\t' 'NR==FNR { if (FNR > 1 && $1 != "") known[tolower($1)] = 1; next }
+                    awk -F'\t' 'FILENAME == ARGV[1] { if ($1 == "hostname" && $2 == "root_domain") next; if ($1 != "") known[tolower($1)] = 1; next }
                                 { if (!(tolower($0) in known)) print }' "$_known_tsv" dnsgen_permutations.txt > dnsgen_permutations.new \
                         && mv dnsgen_permutations.new dnsgen_permutations.txt
                     _after_perm=$(wc -l < dnsgen_permutations.txt 2>/dev/null | tr -d ' ')
@@ -911,14 +927,23 @@ WORDBASE
                         : > dnsgen_results.txt
                     fi
                 fi
+                if (( perm_count > 0 )); then
+                    _resolve_timeout=$(_dnsx_scaled_cap "$perm_count")
+                fi
 
                 local _perm_rc=0
+                # -auto-wildcard filters wildcard answers; -wd (the old flag)
+                # returned NOTHING on a real run — 77/77 roots logged "no
+                # permutations resolved". Only hosts that actually carry a
+                # record count as resolved: dnsx also emits a line for a
+                # NOERROR answer with no records, which is not a subdomain.
                 timeout "$_resolve_timeout" dnsx \
                     -l dnsgen_permutations.txt \
-                    -silent -wd "$domain" -wt 1 \
+                    -silent -auto-wildcard -wt 1 \
+                    -a -aaaa -cname -json \
                     -r "${RESOLVERS_FILE:-/opt/scripts/wordlists/resolvers.txt}" \
                     -t "$(_dnsx_threads)" -timeout "$(_dnsx_query_timeout)" \
-                    -rl "$(_dnsx_rate_limit)" -json \
+                    -rl "$(_dnsx_rate_limit)" \
                     < /dev/null 2>/dev/null > dnsgen_results.json || _perm_rc=$?
                 if _was_capped "$_perm_rc"; then
                     _record_truncation "$domain" "dnsgen-resolve" "hit its ${_resolve_timeout}s cap over ${perm_count} candidates — results are partial"
@@ -926,8 +951,8 @@ WORDBASE
                 fi
 
                 if [[ -s dnsgen_results.json ]]; then
-                    jq -r '.host // empty' dnsgen_results.json 2>/dev/null \
-                        | sort -u > dnsgen_results.txt || true
+                    jq -r 'select(((.a // []) | length) > 0 or ((.aaaa // []) | length) > 0 or ((.cname // []) | length) > 0) | .host // empty' \
+                        dnsgen_results.json 2>/dev/null | sort -u > dnsgen_results.txt || true
                     rm -f dnsgen_results.json
                 else
                     : > dnsgen_results.txt

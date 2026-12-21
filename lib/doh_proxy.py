@@ -42,6 +42,7 @@ Design notes
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict
 import os
 import signal
 import socket
@@ -154,9 +155,10 @@ def cache_ttl(response: bytes, max_ttl: float) -> float:
         ttls.append(ttl)
         rdlen = struct.unpack(">H", response[offset + 8:offset + 10])[0]
         offset += 10 + rdlen
-    if not ttls:
+    if not ttls or max_ttl <= 0:
         return 0.0
-    return float(max(1, min(min(ttls), int(max_ttl))))
+    ttl = min(min(ttls), max_ttl)
+    return float(ttl) if ttl > 0 else 0.0
 
 
 def probe_endpoints(endpoints, timeout: float) -> dict[str, bool]:
@@ -293,7 +295,7 @@ class Stats:
         with self.lock:
             return self.queries, self.answered, self.dropped, dict(self.endpoint_errors)
 
-    def cache_hit_rate(self) -> int:
+    def cache_hits_count(self) -> int:
         with self.lock:
             return self.cache_hits
 
@@ -319,15 +321,16 @@ class DohProxy:
         )
         self._stop = threading.Event()
         cache_size = int(os.environ.get("DOH_CACHE_SIZE", "50000"))
-        cache_on = os.environ.get("DOH_CACHE", "1") != "0" and cache_size > 0
-        self._cache: dict[bytes, tuple[float, bytes]] | None = {} if cache_on else None
+        cache_on = (os.environ.get("DOH_CACHE", "1") != "0" and cache_size > 0
+                    and float(os.environ.get("DOH_CACHE_TTL", "45")) > 0)
+        self._cache: OrderedDict[bytes, tuple[float, bytes]] | None = OrderedDict() if cache_on else None
         self._cache_lock = threading.Lock()
         self._cache_size = max(1, cache_size)
         # Short absolute lifetime: the repeated queries this removes arrive
         # seconds apart (the resolve pass, the status pass, httpx right after),
         # and an answer older than this is simply fetched again. TTL of the
         # answer still bounds it from above.
-        self._cache_max_ttl = float(os.environ.get("DOH_CACHE_TTL", "45"))
+        self._cache_max_ttl = float(os.environ.get("DOH_CACHE_TTL", "45"))  # <= 0 disables caching
 
     # ── HTTP plumbing ───────────────────────────────────────────────────────
     def _session(self) -> requests.Session:
@@ -400,10 +403,12 @@ class DohProxy:
     # zero-answer pass all resolve the same hosts. A small positive-TTL cache
     # removes most of those queries from the DoH endpoints.
     #
-    # Only complete, non-truncated answers with rcode NOERROR or NXDOMAIN are
-    # cached, for min(answer TTL, DOH_CACHE_MAX_TTL) — never a failure, never
-    # SERVFAIL/REFUSED (their legitimate lifetime is seconds). The cache is
-    # bounded (oldest entries evicted) and can be disabled with DOH_CACHE=0.
+    # Only complete, non-truncated NOERROR answers WITH records are cached,
+    # for min(answer TTL, DOH_CACHE_TTL) — never a failure, never
+    # SERVFAIL/REFUSED, never an empty answer or NXDOMAIN (those are negative
+    # answers whose lifetime is governed by the SOA minimum, not a TTL). The
+    # cache is a bounded LRU and can be disabled with DOH_CACHE=0 or
+    # DOH_CACHE_TTL=0.
     # Cached for min(answer TTL, DOH_CACHE_TTL=45s): the duplicate queries this
     # removes occur seconds apart (the resolve pass, its status pass, httpx and
     # the crawlers right after). DOH_CACHE_SIZE (default 50000) bounds memory.
@@ -418,8 +423,9 @@ class DohProxy:
                 return None
             expires, response = hit
             if expires <= now:
-                self._cache.pop(key, None)
+                del self._cache[key]
                 return None
+            self._cache.move_to_end(key)          # least recently used goes first
             # The stored response carries the ID of the query that fetched it.
             # dnsx rejects a reply whose ID does not match its question, so the
             # cached bytes are re-labelled with the CALLER's ID.
@@ -434,10 +440,13 @@ class DohProxy:
         key = wire[12:]
         now = time.monotonic()
         with self._cache_lock:
-            if len(self._cache) >= self._cache_size and key not in self._cache:
-                # Evict the entry closest to expiry (cheap, good enough).
-                oldest = min(self._cache, key=lambda k: self._cache[k][0])
-                self._cache.pop(oldest, None)
+            if key in self._cache:
+                self._cache.move_to_end(key)
+            elif len(self._cache) >= self._cache_size:
+                # O(1) eviction of the least recently used entry (an LRU order
+                # is kept by move_to_end; expired entries are dropped as they
+                # surface at the head or on lookup).
+                self._cache.popitem(last=False)
             self._cache[key] = (now + ttl, response)
 
     def _handle(self, sock: socket.socket, wire: bytes, addr) -> None:
@@ -651,7 +660,7 @@ class DohProxy:
             worst = sorted(errors.items(), key=lambda kv: -kv[1])[:3]
             detail = "  errors=" + ", ".join(f"{k}×{v}" for k, v in worst)
         print(
-            f"[doh-proxy] queries={queries} answered={answered} dropped={dropped} cache_hits={self.stats.cache_hit_rate()}{detail}",
+            f"[doh-proxy] queries={queries} answered={answered} dropped={dropped} cache_hits={self.stats.cache_hits_count()}{detail}",
             file=sys.stderr,
             flush=True,
         )
