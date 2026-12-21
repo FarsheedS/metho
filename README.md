@@ -60,7 +60,7 @@ For each root domain, discovers subdomains through passive enumeration, historic
 | 2 | Historical URL/subdomain discovery | Waymore (root domains only) |
 | 3 | Consolidate + DNSx resolution + HTTPx Round 1 | dnsx, httpx |
 | 4 | Bundled subdomain wordlist (+ optional CeWL word generation) + DNS brute force | dnsx, optional CeWL (`--with-cewl`). If dnsx is killed at its cap, hits already printed to `bruteforce.debug.log` are salvaged into the results (the `-o` writer buffers and used to lose them) |
-| 4b | Subdomain permutation + resolution | dnsgen, dnsx (`-auto-wildcard`; only hosts with a record count as resolved). The complete generated set is ranked before the byte cap is applied (single new label on a seed first, recombinations of seed labels last), and names already in the canonical dataset are not resolved again |
+| 4b | Subdomain permutation + resolution | dnsgen, dnsx (`-auto-wildcard`, A + CNAME; only hosts with a record count as resolved; the timeout cap counts 3 queries per name). The complete generated set is ranked before the byte cap is applied (single new label on a seed first, recombinations of seed labels last), and names already in the canonical dataset are not resolved again |
 | 5 | Consolidate + DNSx delta resolution + HTTPx Round 2 | dnsx, httpx |
 | 6 | Web crawling + JavaScript analysis | Katana (+ optional SubDomainizer via `--with-subdomainizer`) |
 | 7 | Final consolidation + DNSx delta + HTTPx Round 3 | dnsx, httpx |
@@ -232,7 +232,7 @@ Options:
   --threads N               Cloud_Enum thread count (default: 1; only used with --with-cloud-enum)
                             dnsx concurrency is transport-aware — see DNSX_THREADS_DOH / DNSX_THREADS_UDP
   --parallel-hosts N        Hosts crawled in parallel per per-host tool (default: 5)
-  --parallel-domains N      Root domains processed in parallel in Phase 1 (default: 3 open / 1 VDP-safe; HTTP budget is divided)
+  --parallel-domains N      Root domains processed in parallel in Phase 1 (default: 3; HTTP budget is divided)
   --passive-parallel-domains N  Domains whose PASSIVE phase may run at once (default: --parallel-domains).
                             Passive = Stage 1-2: subfaster, crt.name, GitHub-subdomains, AXFR, Waymore
                             — third-party sources. Within a domain the four Stage-1 sources already run
@@ -398,8 +398,8 @@ three shared resources need to be sized against each other.
 | Layer | Default | Aggregate effect |
 |-------|---------|------------------|
 | `--parallel-domains` | `3` | Phase 1 workers, each running a whole per-domain pipeline (the HTTP budget is divided across workers). When `--passive-parallel-domains` / `--active-parallel-domains` are set, each defaults to this value |
-| `--passive-parallel-domains` | `--parallel-domains` | Domains whose passive phase (Stage 1-2: subfaster, crt.name, GitHub, AXFR, Waymore — third-party sources) runs at once. The four Stage-1 sources run concurrently within a domain |
-| `--active-parallel-domains` | `--parallel-domains` | Domains whose active phase (Stage 3-7: resolution, httpx, brute force, dnsgen, crawling — target-facing) runs at once. The HTTP and DNS budgets are divided across these workers; 1 = serial. The active pool takes domains in root-list order as their passive phase finishes |
+| `--passive-parallel-domains` | `--parallel-domains` (max `PASSIVE_PARALLEL_MAX`=16) | Domains whose passive phase (Stage 1-2: subfaster, crt.name, GitHub, AXFR, Waymore — third-party sources) runs at once. The four Stage-1 sources run concurrently within a domain |
+| `--active-parallel-domains` | `--parallel-domains` | Domains whose active phase (Stage 3-7: resolution, httpx, brute force, dnsgen, crawling — target-facing) runs at once. The HTTP and DNS budgets are divided across these workers; 1 = serial. The active pool takes the lowest-numbered domain in root-list order among those whose passive phase has finished |
 | `--parallel-hosts` | `5` | Hosts crawled in parallel *within* each worker — so up to `3 × 5 = 15` concurrent crawls |
 | `--httpx-threads` | `150` (max `200`) | httpx threads **per process**. The real throughput bound: throughput ≈ threads ÷ mean latency, so 50 threads against a corpus full of dead hosts measured 4.34 targets/s while the rate limit sat unused |
 | `HTTPX_TIMEOUT_MAX` / `HTTPX_SECONDS_PER_TARGET` | `3600`s / `1` | Wall-clock ceiling for an httpx round, scaled per target, with a per-request-timeout floor (`ceil(targets/threads) × timeout × 3`) so a small round of dead hosts is not killed at the formula cap. httpx was the last stage with **no cap at all**: Phase 1 bounds it indirectly through the per-domain watchdog, but Phase 3's late probe runs with no watchdog above it, so an unbounded round there could hang the whole run. A killed round keeps what it flushed and is recorded as partial |

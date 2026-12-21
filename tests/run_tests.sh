@@ -134,7 +134,7 @@ t "split pipeline: passive phases overlap (3 at once)" "3" \
   "$(awk '{c += ($1=="start"?1:-1); if (c > m) m=c} END {print m+0}' <(grep ' passive ' "$SPT/events.log"))"
 t "split pipeline: active phases never overlap (serial)" "1" \
   "$(awk '{c += ($1=="start"?1:-1); if (c > m) m=c} END {print m+0}' <(grep ' active ' "$SPT/events.log"))"
-t "split pipeline: active domains keep the root-list order" "a.test b.test c.test d.test " \
+t "split pipeline: active domains keep the root-list order (all ready)" "a.test b.test c.test d.test " \
   "$(grep '^start active ' "$SPT/events.log" | awk '{print $3}' | tr '\n' ' ')"
 t "split pipeline: no active phase starts before its passive phase ended" "1" \
   "$(awk '$1=="start" && $2=="active" && !done[$3] {bad=1} $1=="end" && $2=="passive" {done[$3]=1} $1=="end" && $2=="active" {} END {print bad?0:1}' "$SPT/events.log")"

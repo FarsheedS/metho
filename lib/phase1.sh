@@ -996,6 +996,10 @@ WORDBASE
             if _was_capped "$_dg_rc"; then
                 _record_truncation "$domain" "dnsgen" "hit its ${DNSGEN_TIMEOUT:-120}s cap — permutations are partial"
                 log_warn "dnsgen was KILLED at its ${DNSGEN_TIMEOUT:-120}s cap — the permutation set is PARTIAL"
+                # A killed writer leaves a half-written last line: drop it before
+                # the hostname filter, or a fragment like `am-prd2us-lb.rf` can
+                # pass as a candidate.
+                [[ -s "$_dg_raw" ]] && sed -i '$ d' "$_dg_raw" 2>/dev/null || true
             fi
             grep -E '^[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?)+$' \
                 "$_dg_raw" | sort -u > dnsgen_permutations.txt || : > dnsgen_permutations.txt
