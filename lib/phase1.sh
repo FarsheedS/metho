@@ -3,6 +3,64 @@
 # For each root domain, discovers subdomains via passive enumeration,
 # historical recon, DNS brute force, and web crawling.
 
+# ── dnsgen ranking + byte cap (pure; unit-tested) ─────────────────────────────
+# _dnsgen_rank_cap <permutations_file> <seeds_file> <byte_cap>
+#
+# Rewrites the permutations file in place with the most plausible candidates
+# that fit `cap` bytes and prints how many were dropped. Ranking rewards what a
+# permutation ADDS for a hunter:
+#   * one new label on a seed (staging.mcdonalds.com, dev-api.mcdonalds.com):
+#     the normal way subdomains are named — scored highest;
+#   * a new label that shares a word with a seed label (dev-staging from
+#     staging.mcdonalds.com) — ranked ABOVE an unrelated new label;
+#   * a recombination of labels already seen in the seeds (staging.dev.mcdonalds.com)
+#     — lower still, because those names are usually random;
+#   * deeper names below them; shorter names above; ties alphabetical.
+# Seed labels = labels of the seed hostnames plus the words inside them
+# (split on "-" and digits) so "staging" matches a seed "staging-api".
+_dnsgen_rank_cap() {
+    local perm_file="$1" seeds_file="$2" cap="$3"
+    local kept="${perm_file}.kept" dropped_file="${perm_file}.dropped"
+    awk -v seeds_file="$seeds_file" '
+        BEGIN {
+            while ((getline sd < seeds_file) > 0) {
+                sl = tolower(sd); n = split(sl, p, ".")
+                for (i = 1; i <= n; i++) {
+                    labels[p[i]] = 1
+                    m = split(p[i], w, /[-0-9]+/)
+                    for (j = 1; j <= m; j++) if (length(w[j]) >= 2) words[w[j]] = 1
+                }
+            }
+            close(seeds_file)
+        }
+        {
+            h = tolower($0); n = split(h, p, ".")
+            novel = 0; novel_word = 0; recomb = 0
+            for (i = 1; i <= n; i++) {
+                if (p[i] in labels) { recomb++; continue }
+                novel++
+                m = split(p[i], w, /[-0-9]+/)
+                for (j = 1; j <= m; j++) if (w[j] in words) { novel_word++; break }
+            }
+            if (novel == 1 && recomb > 0) sc = 1000 - (n * 5) + novel_word * 50
+            else if (novel >= 1 && recomb >= 1) sc = 700 - (n * 5) + novel_word * 50
+            else if (novel >= 1) sc = 500 - (n * 5)
+            else sc = 200 - (n * 5) - recomb
+            if (sc < 0) sc = 0
+            printf "%06d\t%s\n", 9999 - sc, h
+        }
+    ' "$perm_file" | LC_ALL=C sort -t "$(printf '\t')" -k1,1n -k2,2 | cut -f2 \
+        | awk -v cap="$cap" '
+            BEGIN { b = 0; d = 0 }
+            { if (b + length($0) + 1 > cap) { d++; next } print; b += length($0) + 1 }
+            END { print d > "/dev/stderr" }
+        ' > "$kept" 2> "$dropped_file"
+    mv "$kept" "$perm_file"
+    local dropped
+    dropped=$(tr -d '[:space:]' < "$dropped_file"); rm -f "$dropped_file"
+    printf '%s\n' "${dropped:-0}"
+}
+
 run_phase1() {
     local pdir="${OUTPUT_DIR}/phase1"
     mkdir -p "$pdir"
@@ -24,16 +82,20 @@ run_phase1() {
     # complete, merge_per_domain_dns combines them into the global TSV that
     # Phase 2 and Phase 3 consume.
     _process_domain_wrapper() {
-        local _d="$1" _cap="${DOMAIN_TIMEOUT:-7200}"
+        local _d="$1" _phase="${2:-all}" _cap="${DOMAIN_TIMEOUT:-7200}"
+        local _saved_cwd="$PWD"
         if [[ "$_cap" -le 0 ]]; then
-            process_domain "$_d" "$pdir"
+            # Subshell: process_domain cd's into the domain directory and must not
+            # move the caller (the active-worker loop lists its queue by a path).
+            ( process_domain "$_d" "$pdir" "$_phase" )
+            cd "$_saved_cwd" 2>/dev/null || true
             return 0
         fi
         # Run the domain as a background job in THIS shell so it keeps every
         # sourced function (`timeout` cannot wrap a shell function), guarded by
         # a watchdog that TERMs then KILLs it if it outlives the cap. One stuck
         # domain can no longer gate the whole pool; partial results are kept.
-        process_domain "$_d" "$pdir" &
+        process_domain "$_d" "$pdir" "$_phase" &
         local _worker=$!
         ( sleep "$_cap"; kill -TERM "$_worker" 2>/dev/null; sleep 10; kill -KILL "$_worker" 2>/dev/null ) &
         local _watch=$!
@@ -53,6 +115,7 @@ run_phase1() {
             : > "${pdir}/${_d}.truncated" 2>/dev/null || true
             _record_truncation "$_d" "domain-watchdog" "killed at ${_cap}s"
         fi
+        cd "$_saved_cwd" 2>/dev/null || true
         return 0
     }
 
@@ -64,18 +127,86 @@ run_phase1() {
     local _workers="${PARALLEL_DOMAINS:-3}"
     local _budget="${RATE_LIMIT:-5}"
     local _dns_budget="${DNSX_RATE_LIMIT:-120}"
-    (( _workers > domain_count )) && _workers=$domain_count
-    (( _workers > _budget )) && _workers=$_budget
-    (( _workers > _dns_budget )) && _workers=$_dns_budget
-    (( _workers < 1 )) && _workers=1
-    METHO_HTTPX_RATE=$(( _budget / _workers ))
-    METHO_DNSX_RATE=$(( _dns_budget / _workers ))
+    # Passive (Stages 1-2) and active (Stages 3-7) pools. Each defaults to
+    # --parallel-domains (the old behaviour: N full domain workers).
+    local _p_workers="${PASSIVE_PARALLEL_DOMAINS:-$_workers}"
+    local _a_workers="${ACTIVE_PARALLEL_DOMAINS:-$_workers}"
+    local _pmax="${PASSIVE_PARALLEL_MAX:-16}"
+    if (( _p_workers > _pmax )); then
+        log_warn "PASSIVE_PARALLEL_DOMAINS=${_p_workers} exceeds PASSIVE_PARALLEL_MAX=${_pmax} — clamping (each passive worker runs subfaster, crt.name, GitHub, AXFR and Waymore with its own threads)"
+        _p_workers=$_pmax
+    fi
+    (( _p_workers > domain_count )) && _p_workers=$domain_count
+    (( _a_workers > domain_count )) && _a_workers=$domain_count
+    (( _a_workers > _budget )) && _a_workers=$_budget
+    (( _a_workers > _dns_budget )) && _a_workers=$_dns_budget
+    (( _p_workers < 1 )) && _p_workers=1
+    (( _a_workers < 1 )) && _a_workers=1
+    # The target-facing and DNS budgets are shared among the ACTIVE workers:
+    # passive sources are third-party APIs that carry their own caps.
+    METHO_HTTPX_RATE=$(( _budget / _a_workers ))
+    METHO_DNSX_RATE=$(( _dns_budget / _a_workers ))
     (( METHO_HTTPX_RATE < 1 )) && METHO_HTTPX_RATE=1
     (( METHO_DNSX_RATE < 1 )) && METHO_DNSX_RATE=1
     export METHO_HTTPX_RATE METHO_DNSX_RATE
 
-    log_info "Processing ${domain_count} domains with ${_workers} parallel workers (per-worker target HTTP budget: ${METHO_HTTPX_RATE}/s, aggregate ${_budget}/s; per-worker dnsx: ${METHO_DNSX_RATE}/s, aggregate ${_dns_budget}/s)..."
-    bounded_parallel "$_workers" "$root_domains_file" _process_domain_wrapper
+    if [[ "$_p_workers" == "$_workers" && "$_a_workers" == "$_workers" ]]; then
+        # Default: N full domain workers, each domain end to end.
+        log_info "Processing ${domain_count} domains with ${_workers} parallel workers (per-worker target HTTP budget: ${METHO_HTTPX_RATE}/s, aggregate ${_budget}/s; per-worker dnsx: ${METHO_DNSX_RATE}/s, aggregate ${_dns_budget}/s)..."
+        bounded_parallel "$_workers" "$root_domains_file" _process_domain_wrapper
+    else
+        # Split pipeline: passive phases run in a pool of _p_workers across
+        # domains; every finished passive phase enqueues its domain for the
+        # _a_workers active workers (1 = all active stages of all domains run
+        # one domain at a time, in root-list order).
+        log_info "Split pipeline: ${_p_workers} passive worker(s) (third-party sources, any number of domains) + ${_a_workers} active worker(s) per domain (target-facing: resolution, httpx, brute force, dnsgen, crawl) — per-worker target HTTP budget: ${METHO_HTTPX_RATE}/s, aggregate ${_budget}/s; per-worker dnsx: ${METHO_DNSX_RATE}/s, aggregate ${_dns_budget}/s"
+        local _qroot
+        _qroot=$(cd "$pdir" && pwd)                       # absolute: workers cd elsewhere
+        local _qdir="${_qroot}/.active_queue" _qdone="${_qroot}/.passive_done"
+        rm -rf "$_qdir"; mkdir -p "$_qdir"; rm -f "$_qdone"
+
+        _active_worker_loop() {
+            # This loop lives in its own background subshell for the whole run;
+            # errexit is off inside it so one odd command cannot end the worker
+            # (the per-domain work has its own watchdog and error handling).
+            set +e
+            local _slot="$1" _item _dom _work
+            while true; do
+                _item=$(ls "$_qdir" 2>/dev/null | grep -v '^\.' | head -1)
+                if [[ -n "$_item" ]]; then
+                    _work="${_qdir}/.work.${_slot}.${_item}"
+                    if mv "${_qdir}/${_item}" "$_work" 2>/dev/null; then
+                        _dom="${_item#*.}"
+                        rm -f "$_work"
+                        _process_domain_wrapper "$_dom" active || true
+                    fi
+                    continue
+                fi
+                [[ -f "$_qdone" ]] && break
+                sleep 2
+            done
+        }
+        _passive_worker() {
+            local _d="$1" _idx
+            _process_domain_wrapper "$_d" passive
+            # Queue by line number in the domain file so the active pool keeps
+            # the operator's order (contract roots first, as listed).
+            _idx=$(grep -nxF -- "$_d" "$root_domains_file" 2>/dev/null | head -1 | cut -d: -f1)
+            _idx=$(printf '%06d' "${_idx:-999999}")
+            : > "${_qdir}/${_idx}.${_d}"
+        }
+
+        local -a _active_pids=()
+        local _slot
+        for (( _slot = 1; _slot <= _a_workers; _slot++ )); do
+            _active_worker_loop "$_slot" &
+            _active_pids+=("$!")
+        done
+        bounded_parallel "$_p_workers" "$root_domains_file" _passive_worker
+        : > "$_qdone"
+        for _pid in "${_active_pids[@]}"; do wait "$_pid" 2>/dev/null || true; done
+        rm -rf "$_qdir" "$_qdone"
+    fi
 
     # Surface incompleteness here, while the operator is still watching, rather
     # than leaving it as one buried [!] line. Everything downstream (Phase 2,
@@ -103,111 +234,9 @@ run_phase1() {
     merge_per_domain_dns
 }
 
-# ── CeWL helpers (Stage 4) ─────────────────────────────────────────────────
-# CeWL keeps the spider frontier and every collected word in RAM (it prints
-# words only after the crawl finishes). On large doc/library sites a `-d 2`
-# crawl can grow past the container's memory and get SIGKILLed by the kernel
-# OOM killer — we watched this happen mid-run ("Killed" after ~2.5 min on a
-# big docs host, far below the 600s timeout). CeWL itself has NO page-limit
-# or memory flag (per the digininja/CeWL README the only crawl-size levers
-# are -d, staying on-site, --exclude and --allowed), so we bound it from the
-# outside:
-#
-#   * `ulimit -v` caps the cewl process's address space at CEWL_MEM_LIMIT_MB.
-#     When Ruby hits it, cewl exits non-zero (NoMemoryError) instead of the
-#     kernel OOM-killing it — and potentially destabilizing the Docker VM.
-#   * On ANY failure (memory cap, timeout, crash) we retry the same host at
-#     depth 1 — breadth across all live hosts matters more for wordlist
-#     diversity than depth on one host, so we degrade gracefully instead of
-#     losing the host's words entirely. CeWL only prints its wordlist after
-#     the crawl completes, so a killed crawl appends nothing — no partial
-#     junk reaches the wordlist.
-#   * `< /dev/null` detaches cewl's stdin from the enclosing `while read`
-#     loop (defence against the stdin-consumption bug class that
-#     katana exhibited).
-run_cewl() {
-    local url="$1" depth="$2"
-    (
-        ulimit -v "$(( ${CEWL_MEM_LIMIT_MB:-1024} * 1024 ))" 2>/dev/null || true
-        exec timeout "${CEWL_TIMEOUT:-600}" cewl "$url" \
-            -d "$depth" -m 5 --with-numbers < /dev/null 2>/dev/null
-    )
-}
-
-# CeWL output format (per digininja/CeWL cewl.rb): without -c/--count it
-# prints one bare word per line. We deliberately do NOT pass -c — the count
-# column is noise for ShuffleDNS brute force. `--with-numbers` keeps
-# alphanumeric tokens like `iso9001`/`s3` that the source would otherwise
-# strip. The awk chain re-filters defensively: CeWL writes connection
-# errors to STDOUT (not STDERR) when not in -v mode, and the second awk
-# drops anything that isn't a clean 3–20 char token containing at least one
-# letter. (The letter floor used to be >= 2, which silently dropped
-# valuable labels like mx1, db2, s3x — pure-digit strings are still
-# dropped; leading-digit tokens are removed later by the post-filter.)
-cewl_filter() {
-    awk 'length >= 3 && length <= 20' | \
-    awk '{ orig=$0; if (match($0, /^[a-zA-Z0-9_-]{3,20}$/) && gsub(/[a-zA-Z]/, "&") >= 1) print orig }' | \
-    tr '[:upper:]' '[:lower:]'
-}
-
-process_domain() {
+# Stage 1 passive source: subfaster (runs concurrently with the others; writes its own files)
+_stage1_subfaster() {
     local domain="$1"
-    local pdir="$2"
-    local ddir="${pdir}/${domain}"
-    mkdir -p "$ddir"
-
-    # Set when Stage 3 shows DNS is broken (fake-IP VPN / dead resolvers):
-    # nothing resolves and every host is bogon/timeout. Gates the brute-force
-    # and dnsgen stages, which would otherwise grind for many minutes on names
-    # that cannot resolve.
-    local _dns_dead=0
-
-    log_info "────────────────────────────────────────────"
-    log_info "Processing domain: $domain"
-    log_info "────────────────────────────────────────────"
-
-    cd "$ddir" || return 1
-
-    # Per-domain canonical DNS dataset. Each parallel domain gets its own
-    # canonical_dns.tsv and httpx_metadata.tsv in its per-domain directory.
-    # After all domains complete, merge_per_domain_dns combines them into
-    # the global TSV. These exports are scoped to this subshell (via
-    # bounded_parallel), so the parent shell retains the global defaults
-    # for Phase 2/3.
-    export CANONICAL_DNS_TSV="${ddir}/canonical_dns.tsv"
-    export HTTPX_META_TSV="${ddir}/httpx_metadata.tsv"
-    # Per-domain probe ledger: every hostname this worker hands to httpx,
-    # responders and silent hosts alike. merge_per_domain_dns folds these into
-    # the global ledger Phase 3's late pass diffs against.
-    #
-    # Reset here, like the TSV below: both grow by appending/merging, so a
-    # per-domain file left by an earlier run in a reused output directory would
-    # carry its hosts into this run — and Phase 3 would then skip hosts that
-    # were never probed. The TSV has always been reset at this point; these two
-    # were not.
-    export METHO_HTTPX_LEDGER="${ddir}/httpx_probed.txt"
-    rm -f "$METHO_HTTPX_LEDGER" "$HTTPX_META_TSV"
-    # Clear per-domain stage artifacts so --no-crawl / --no-bruteforce / missing
-    # sources never ingest a previous run's files from a reused output dir.
-    rm -rf katana subdomainizer waymore_output
-    rm -f subfaster_results.txt crtname_results.txt crtname_raw.json \
-          github_subdomains.txt axfr_results.txt axfr_subdomains.txt \
-          waymore_urls.txt waymore_all_domains.txt waymore_subdomains.txt \
-          shuffledns_results.txt dnsgen_results.txt dnsgen_results.json \
-          subdomainizer_subdomains.txt all_subdomains_round1.txt \
-          all_subdomains_round2.txt all_subdomains_final.txt \
-          live_subdomains_round1.txt live_subdomains_round2.txt live_subdomains_final.txt
-    init_canonical_dns
-
-    # Seed this domain's root into the per-domain canonical dataset so the
-    # apex is not missed (previously done globally in run_phase1 for all
-    # roots at once; now per-domain since each has its own TSV).
-    printf '%s\n' "$domain" > .root_seed.txt
-    canonical_dns_add_sources "root" .root_seed.txt "$domain"
-
-    # ── Stage 1: Passive Subdomain Enumeration ──────────────────────────────
-    log_info "Stage 1: Passive subdomain enumeration"
-
     # Subfaster (replaces Subfinder)
     if command -v subfaster &>/dev/null; then
         log_info "Running Subfaster..."
@@ -226,10 +255,18 @@ process_domain() {
     else
         log_warn "Subfaster not found, skipping passive subdomain enumeration"
     fi
+}
 
+# Stage 1 passive source: crtname (runs concurrently with the others; writes its own files)
+_stage1_crtname() {
+    local domain="$1"
     # crt.name — Certificate Transparency
     crtname_query "$domain" crtname_results.txt crtname_raw.json
+}
 
+# Stage 1 passive source: github (runs concurrently with the others; writes its own files)
+_stage1_github() {
+    local domain="$1"
     # GitHub-subdomains — search GitHub code for subdomain references.
     # Unique source: developers commit config files, internal URLs, and
     # hostname references that no DNS/CT/archive source indexes.
@@ -283,7 +320,11 @@ process_domain() {
     else
         log_warn "github-subdomains not found, skipping GitHub subdomain discovery"
     fi
+}
 
+# Stage 1 passive source: axfr (runs concurrently with the others; writes its own files)
+_stage1_axfr() {
+    local domain="$1"
     # DNS zone transfer (AXFR) — rarely permitted on modern targets, but
     # near-zero cost to attempt and a complete zone dump when it works.
     log_info "Attempting DNS zone transfer (AXFR)..."
@@ -309,6 +350,133 @@ process_domain() {
     else
         log_info "AXFR: zone transfer not permitted (expected for most targets)"
     fi
+}
+
+# ── CeWL helpers (Stage 4) ─────────────────────────────────────────────────
+# CeWL keeps the spider frontier and every collected word in RAM (it prints
+# words only after the crawl finishes). On large doc/library sites a `-d 2`
+# crawl can grow past the container's memory and get SIGKILLed by the kernel
+# OOM killer — we watched this happen mid-run ("Killed" after ~2.5 min on a
+# big docs host, far below the 600s timeout). CeWL itself has NO page-limit
+# or memory flag (per the digininja/CeWL README the only crawl-size levers
+# are -d, staying on-site, --exclude and --allowed), so we bound it from the
+# outside:
+#
+#   * `ulimit -v` caps the cewl process's address space at CEWL_MEM_LIMIT_MB.
+#     When Ruby hits it, cewl exits non-zero (NoMemoryError) instead of the
+#     kernel OOM-killing it — and potentially destabilizing the Docker VM.
+#   * On ANY failure (memory cap, timeout, crash) we retry the same host at
+#     depth 1 — breadth across all live hosts matters more for wordlist
+#     diversity than depth on one host, so we degrade gracefully instead of
+#     losing the host's words entirely. CeWL only prints its wordlist after
+#     the crawl completes, so a killed crawl appends nothing — no partial
+#     junk reaches the wordlist.
+#   * `< /dev/null` detaches cewl's stdin from the enclosing `while read`
+#     loop (defence against the stdin-consumption bug class that
+#     katana exhibited).
+run_cewl() {
+    local url="$1" depth="$2"
+    (
+        ulimit -v "$(( ${CEWL_MEM_LIMIT_MB:-1024} * 1024 ))" 2>/dev/null || true
+        exec timeout "${CEWL_TIMEOUT:-600}" cewl "$url" \
+            -d "$depth" -m 5 --with-numbers < /dev/null 2>/dev/null
+    )
+}
+
+# CeWL output format (per digininja/CeWL cewl.rb): without -c/--count it
+# prints one bare word per line. We deliberately do NOT pass -c — the count
+# column is noise for ShuffleDNS brute force. `--with-numbers` keeps
+# alphanumeric tokens like `iso9001`/`s3` that the source would otherwise
+# strip. The awk chain re-filters defensively: CeWL writes connection
+# errors to STDOUT (not STDERR) when not in -v mode, and the second awk
+# drops anything that isn't a clean 3–20 char token containing at least one
+# letter. (The letter floor used to be >= 2, which silently dropped
+# valuable labels like mx1, db2, s3x — pure-digit strings are still
+# dropped; leading-digit tokens are removed later by the post-filter.)
+cewl_filter() {
+    awk 'length >= 3 && length <= 20' | \
+    awk '{ orig=$0; if (match($0, /^[a-zA-Z0-9_-]{3,20}$/) && gsub(/[a-zA-Z]/, "&") >= 1) print orig }' | \
+    tr '[:upper:]' '[:lower:]'
+}
+
+# process_domain <domain> <pdir> [all|passive|active]
+#   all     the whole per-domain pipeline (default; unchanged behaviour)
+#   passive Stages 1-2 only (passive enumeration + historical recon)
+#   active  Stages 3-7 only, on what the passive phase already wrote
+process_domain() {
+    local domain="$1"
+    local pdir="$2"
+    local phase="${3:-all}"
+    local ddir="${pdir}/${domain}"
+    mkdir -p "$ddir"
+
+    # Set when Stage 3 shows DNS is broken (fake-IP VPN / dead resolvers):
+    # nothing resolves and every host is bogon/timeout. Gates the brute-force
+    # and dnsgen stages, which would otherwise grind for many minutes on names
+    # that cannot resolve.
+    local _dns_dead=0
+
+    log_info "────────────────────────────────────────────"
+    log_info "Processing domain: $domain"
+    log_info "────────────────────────────────────────────"
+
+    cd "$ddir" || return 1
+
+    # Per-domain canonical DNS dataset. Each parallel domain gets its own
+    # canonical_dns.tsv and httpx_metadata.tsv in its per-domain directory.
+    # After all domains complete, merge_per_domain_dns combines them into
+    # the global TSV. These exports are scoped to this subshell (via
+    # bounded_parallel), so the parent shell retains the global defaults
+    # for Phase 2/3.
+    export CANONICAL_DNS_TSV="${ddir}/canonical_dns.tsv"
+    export HTTPX_META_TSV="${ddir}/httpx_metadata.tsv"
+    # Per-domain probe ledger: every hostname this worker hands to httpx,
+    # responders and silent hosts alike. merge_per_domain_dns folds these into
+    # the global ledger Phase 3's late pass diffs against.
+    #
+    # Reset here, like the TSV below: both grow by appending/merging, so a
+    # per-domain file left by an earlier run in a reused output directory would
+    # carry its hosts into this run — and Phase 3 would then skip hosts that
+    # were never probed. The TSV has always been reset at this point; these two
+    # were not.
+    export METHO_HTTPX_LEDGER="${ddir}/httpx_probed.txt"
+    rm -f "$METHO_HTTPX_LEDGER" "$HTTPX_META_TSV"
+    if [[ "$phase" != "active" ]]; then
+        # Clear per-domain stage artifacts so --no-crawl / --no-bruteforce / missing
+        # sources never ingest a previous run's files from a reused output dir.
+        # Skipped in the active phase of a split run: it consumes what the
+        # passive phase just wrote.
+        rm -rf katana subdomainizer waymore_output
+        rm -f subfaster_results.txt crtname_results.txt crtname_raw.json \
+              github_subdomains.txt axfr_results.txt axfr_subdomains.txt \
+              waymore_urls.txt waymore_all_domains.txt waymore_subdomains.txt \
+              shuffledns_results.txt dnsgen_results.txt dnsgen_results.json \
+              subdomainizer_subdomains.txt all_subdomains_round1.txt \
+              all_subdomains_round2.txt all_subdomains_final.txt \
+              live_subdomains_round1.txt live_subdomains_round2.txt live_subdomains_final.txt
+        init_canonical_dns
+
+        # Seed this domain's root into the per-domain canonical dataset so the
+        # apex is not missed (previously done globally in run_phase1 for all
+        # roots at once; now per-domain since each has its own TSV).
+        printf '%s\n' "$domain" > .root_seed.txt
+        canonical_dns_add_sources "root" .root_seed.txt "$domain"
+    fi
+
+    # Stages 1-2 (passive) are skipped for the active phase of a split run.
+    if [[ "$phase" != "active" ]]; then
+
+    # ── Stage 1: Passive Subdomain Enumeration ──────────────────────────────
+    # The four passive sources are independent third-party lookups and write
+    # different files: run them concurrently inside the domain worker. The
+    # results are merged into the canonical dataset sequentially below.
+    local -a _s1_pids=()
+    _stage1_subfaster "$domain" & _s1_pids+=("$!")
+    _stage1_crtname "$domain"   & _s1_pids+=("$!")
+    _stage1_github "$domain"    & _s1_pids+=("$!")
+    _stage1_axfr "$domain"      & _s1_pids+=("$!")
+    local _s1_p
+    for _s1_p in "${_s1_pids[@]}"; do wait "$_s1_p" 2>/dev/null || true; done
 
     # Add all Stage 1 discoveries to the canonical DNS dataset
     [[ -s subfaster_results.txt ]] && canonical_dns_add_sources "subfaster" "subfaster_results.txt" "$domain"
@@ -367,6 +535,13 @@ process_domain() {
         log_warn "Waymore not found, skipping historical reconnaissance"
     fi
 
+    if [[ "$phase" == "passive" ]]; then
+        # Split pipeline: the active pool takes this domain from here.
+        cd "$pdir" || return 0
+        return 0
+    fi
+    fi  # end of the passive-only block (Stages 1-2)
+
     # ── Stage 3: Consolidate + DNSx Canonical Resolution + HTTPx Round 1 ────
     log_info "Stage 3: Consolidating passive results + DNSx resolution + HTTPx Round 1"
 
@@ -406,7 +581,7 @@ process_domain() {
     if [[ "${CANONICAL_LAST_RESOLVED:-0}" -eq 0 \
           && $(( ${CANONICAL_LAST_BOGON:-0} + ${CANONICAL_LAST_TIMEOUT:-0} )) -ge 5 ]]; then
         _dns_dead=1
-        log_warn "DNS looks BROKEN for $domain: 0 resolved, ${CANONICAL_LAST_BOGON:-0} bogon / ${CANONICAL_LAST_TIMEOUT:-0} timeout"
+        log_warn "DNS looks BROKEN for $domain: 0 resolved, ${CANONICAL_LAST_BOGON:-0} bogon / ${CANONICAL_LAST_TIMEOUT:-0} timeout (${CANONICAL_LAST_NO_RECORDS:-0} answered with no records, not counted)"
         log_warn "  Likely a fake-IP VPN hijacking UDP/53 (198.18.x.x) or blocked public resolvers."
         log_warn "  Skipping brute-force + dnsgen for $domain (cannot resolve). Fix DNS (disconnect VPN / use TCP resolvers) and re-run."
     fi
@@ -644,7 +819,32 @@ WORDBASE
             _record_truncation "$domain" "dnsx-bruteforce" "hit its ${_bf_timeout}s cap — brute-force coverage is partial"
             log_warn "dnsx bruteforce was KILLED at its ${_bf_timeout}s cap — coverage is PARTIAL (see ${bruteforce_log})"
             tail -5 "$bruteforce_log" 2>/dev/null | sed 's/^/    /'
-        elif [[ "$bruteforce_exit" -ne 0 ]]; then
+        fi
+        # Salvage hits dnsx printed before it was killed. `-o` is buffered, so a
+        # capped run left found names in the debug log (stdout) while
+        # shuffledns_results.txt was empty — on a real run two roots lost their
+        # only brute hits that way. Keep only lines that are a hostname of THIS
+        # domain (dnsx -silent prints bare names; warnings carry brackets/spaces).
+        if [[ "$bruteforce_exit" -ne 0 && -s "$bruteforce_log" ]]; then
+            local _salvage="${bruteforce_log}.hits"
+            awk -v d="$domain" '
+                { h = tolower($1); sub(/\.$/, "", h) }
+                h ~ /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/ &&
+                (h == tolower(d) || substr(h, length(h) - length(d)) == "." tolower(d)) { print h }
+            ' "$bruteforce_log" | sort -u > "$_salvage"
+            if [[ -s "$_salvage" ]]; then
+                local _before_n _after_n _salv_n
+                [[ -f shuffledns_results.txt ]] || : > shuffledns_results.txt
+                _before_n=$(wc -l < shuffledns_results.txt | tr -d ' ')
+                cat "$_salvage" >> shuffledns_results.txt
+                sort -u shuffledns_results.txt -o shuffledns_results.txt || true
+                _after_n=$(wc -l < shuffledns_results.txt | tr -d ' ')
+                _salv_n=$(( _after_n - _before_n ))
+                (( _salv_n > 0 )) && log_info "dnsx bruteforce: salvaged ${_salv_n} hit(s) from the debug log that the killed writer had not flushed"
+            fi
+            rm -f "$_salvage"
+        fi
+        if [[ "$bruteforce_exit" -ne 0 ]] && ! _was_capped "$bruteforce_exit"; then
             log_warn "dnsx bruteforce exited with code ${bruteforce_exit} — see ${bruteforce_log}"
             tail -5 "$bruteforce_log" 2>/dev/null | sed 's/^/    /'
         fi
@@ -783,28 +983,54 @@ WORDBASE
             local _dg_cap="${DNSGEN_MAX_OUTPUT_BYTES:-524288}"
             local _dg_raw="dnsgen_permutations.raw"
             case $- in *e*) _dg_prev_e=1; set +e;; esac
+            # The generator output is streamed in full: dnsgen emits names in a
+            # fixed order (alphabetical in v2), so cutting the stream would keep
+            # an alphabetical slice of the permutations. Rank the complete set,
+            # then apply the byte cap to the ranked list: the cap bounds what
+            # gets RESOLVED (the expensive part); what gets dropped is the least
+            # plausible. DNSGEN_TIMEOUT still bounds the generation time.
             timeout "${DNSGEN_TIMEOUT:-120}" dnsgen dnsgen_input.txt \
-                < /dev/null 2>/dev/null \
-                | head -c "$_dg_cap" > "$_dg_raw"
-            _dg_rc=${PIPESTATUS[0]}
+                < /dev/null 2>/dev/null > "$_dg_raw"
+            _dg_rc=$?
             [[ "$_dg_prev_e" == 1 ]] && set -e
             if _was_capped "$_dg_rc"; then
                 _record_truncation "$domain" "dnsgen" "hit its ${DNSGEN_TIMEOUT:-120}s cap — permutations are partial"
                 log_warn "dnsgen was KILLED at its ${DNSGEN_TIMEOUT:-120}s cap — the permutation set is PARTIAL"
+                # A killed writer leaves a half-written last line: drop it before
+                # the hostname filter, or a fragment like `am-prd2us-lb.rf` can
+                # pass as a candidate.
+                [[ -s "$_dg_raw" ]] && sed -i '$ d' "$_dg_raw" 2>/dev/null || true
             fi
             grep -E '^[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?)+$' \
-                "$_dg_raw" > dnsgen_permutations.txt || : > dnsgen_permutations.txt
-
-            # Drop a possibly-truncated last line ONLY when the raw stream hit
-            # the byte cap (head -c cuts mid-line). Deleting it unconditionally
-            # removed the last valid permutation on every run.
-            local _dg_bytes
-            _dg_bytes=$(wc -c < "$_dg_raw" 2>/dev/null | tr -d '[:space:]')
+                "$_dg_raw" | sort -u > dnsgen_permutations.txt || : > dnsgen_permutations.txt
             rm -f "$_dg_raw"
-            if [[ "${_dg_bytes:-0}" -ge "$_dg_cap" ]]; then
-                _record_truncation "$domain" "dnsgen-output" "candidate list hit DNSGEN_MAX_OUTPUT_BYTES=${_dg_cap} — permutations truncated"
-                log_warn "dnsgen output hit its ${_dg_cap}-byte cap — the permutation set is TRUNCATED"
-                [[ -s dnsgen_permutations.txt ]] && sed -i '$ d' dnsgen_permutations.txt 2>/dev/null || true
+
+            # Drop names already in the canonical dataset BEFORE ranking/capping:
+            # they would otherwise take cap slots and then be thrown away.
+            # Skip permutations already present in the canonical dataset: resolving
+            # them again returns the same answer and adds nothing.
+            local _known_tsv="${CANONICAL_DNS_TSV:-${OUTPUT_DIR}/canonical_dns.tsv}"
+            if [[ -s "$_known_tsv" ]]; then
+                local _before_perm _after_perm
+                _before_perm=$(wc -l < dnsgen_permutations.txt 2>/dev/null | tr -d ' ')
+                awk -F'\t' 'FILENAME == ARGV[1] { if ($1 == "hostname" && $2 == "root_domain") next; if ($1 != "") known[tolower($1)] = 1; next }
+                            { if (!(tolower($0) in known)) print }' "$_known_tsv" dnsgen_permutations.txt > dnsgen_permutations.new \
+                    && mv dnsgen_permutations.new dnsgen_permutations.txt
+                _after_perm=$(wc -l < dnsgen_permutations.txt 2>/dev/null | tr -d ' ')
+                if [[ "${_before_perm:-0}" -gt "${_after_perm:-0}" ]]; then
+                    log_info "  dnsgen: skipped $(( _before_perm - _after_perm )) permutation(s) already in the canonical dataset"
+                fi
+                log_info "  dnsgen: $(wc -l < dnsgen_permutations.txt 2>/dev/null | tr -d ' ') new permutation candidate(s) to resolve"
+            fi
+
+            # Rank and cap with the helper (unit-tested by tests/run_tests.sh).
+            if [[ -s dnsgen_permutations.txt && "$(wc -c < dnsgen_permutations.txt | tr -d ' ')" -gt "$_dg_cap" ]]; then
+                local _dg_dropped=""
+                _dg_dropped=$(_dnsgen_rank_cap dnsgen_permutations.txt dnsgen_input.txt "$_dg_cap")
+                if [[ "${_dg_dropped:-0}" -gt 0 ]]; then
+                    _record_truncation "$domain" "dnsgen-output" "candidate list hit DNSGEN_MAX_OUTPUT_BYTES=${_dg_cap} — ${_dg_dropped} least-plausible permutation(s) were not resolved"
+                    log_warn "dnsgen output hit its ${_dg_cap}-byte cap after ranking — ${_dg_dropped} least-plausible permutation(s) dropped"
+                fi
             fi
 
             if [[ -s dnsgen_permutations.txt ]]; then
@@ -812,23 +1038,25 @@ WORDBASE
                 perm_count=$(wc -l < dnsgen_permutations.txt)
                 log_info "  Generated $perm_count permutation candidates, resolving..."
 
-                # Resolve permutations using dnsx with wildcard detection.
-                # dnsx -wd performs inline wildcard filtering (replaces
-                # shuffledns -sw). -wt 1 = strict per-host wildcard check.
-                # -t 500 = high thread count (dnsx defaults to 100; we need
-                # massdns-level throughput for bulk permutation resolution).
-                # Dynamic timeout scaled to the candidate count and the actual
-                # DNS rate so a large set is not killed prematurely.
+                # Timeout scaled to the candidate count and the DNS rate, at 3
+                # queries per name (A + CNAME plus the wildcard-detection probes).
                 local _resolve_timeout
-                _resolve_timeout=$(_dnsx_scaled_cap "$perm_count")
+                _resolve_timeout=$(_dnsx_scaled_cap "$perm_count" 3)
+
 
                 local _perm_rc=0
+                # -auto-wildcard filters wildcard answers; -wd (the old flag)
+                # returned NOTHING on a real run — 77/77 roots logged "no
+                # permutations resolved". Only hosts that actually carry a
+                # record count as resolved: dnsx also emits a line for a
+                # NOERROR answer with no records, which is not a subdomain.
                 timeout "$_resolve_timeout" dnsx \
                     -l dnsgen_permutations.txt \
-                    -silent -wd "$domain" -wt 1 \
+                    -silent -auto-wildcard -wt 1 \
+                    -a -cname -json \
                     -r "${RESOLVERS_FILE:-/opt/scripts/wordlists/resolvers.txt}" \
                     -t "$(_dnsx_threads)" -timeout "$(_dnsx_query_timeout)" \
-                    -rl "$(_dnsx_rate_limit)" -json \
+                    -rl "$(_dnsx_rate_limit)" \
                     < /dev/null 2>/dev/null > dnsgen_results.json || _perm_rc=$?
                 if _was_capped "$_perm_rc"; then
                     _record_truncation "$domain" "dnsgen-resolve" "hit its ${_resolve_timeout}s cap over ${perm_count} candidates — results are partial"
@@ -836,8 +1064,8 @@ WORDBASE
                 fi
 
                 if [[ -s dnsgen_results.json ]]; then
-                    jq -r '.host // empty' dnsgen_results.json 2>/dev/null \
-                        | sort -u > dnsgen_results.txt || true
+                    jq -r 'select(((.a // []) | length) > 0 or ((.aaaa // []) | length) > 0 or ((.cname // []) | length) > 0) | .host // empty' \
+                        dnsgen_results.json 2>/dev/null | sort -u > dnsgen_results.txt || true
                     rm -f dnsgen_results.json
                 else
                     : > dnsgen_results.txt

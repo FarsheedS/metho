@@ -359,6 +359,17 @@ _httpx_probe_threads() {
     fi
 }
 
+# Final httpx thread count: the transport's pool share, bounded by the ceiling
+# (HTTPX_THREADS_MAX) and at least 1. Independent of the rate limit — see the
+# call site for why. Pure and unit-testable.
+_httpx_effective_threads() {
+    local t
+    t=$(_httpx_probe_threads "${1:-0}")
+    (( t > HTTPX_THREADS_MAX )) && t=$HTTPX_THREADS_MAX
+    (( t < 1 )) && t=1
+    echo "$t"
+}
+
 # Does the proxy actually resolve? A listening socket is not enough — the
 # proxy can be up while every endpoint is blocked.
 _doh_proxy_answers() {
@@ -633,9 +644,28 @@ filter_in_scope_hostnames() {
 # target scope actually contains (co.uk, com.tr, co.za, co.tz, co.ke, co.mz,
 # co.ls, com.eg, ...) plus common extras. Single-label TLDs fall through to
 # last-two-labels. Callers still filter results to the exact in-scope host.
-_METHO_MULTI_SUFFIXES=" co.uk org.uk gov.uk ac.uk me.uk com.tr net.tr org.tr gov.tr co.za org.za co.tz co.ke co.mz com.mz co.ls com.eg net.eg co.nz com.au net.au org.au co.in co.id com.br com.mx co.jp com.sg com.my "
+_METHO_MULTI_SUFFIXES=" ac.th ac.uk co.ao co.at co.bw co.cr co.id co.il co.in co.jp co.ke co.kr co.ls co.ma co.mz co.nz co.th co.tz co.ug co.uk co.ve co.za co.zw com.al com.am com.ar com.au com.az com.ba com.bh com.bo com.br com.by com.cn com.co com.cy com.de com.do com.ec com.ee com.eg com.es com.fr com.ge com.gr com.gt com.hk com.hn com.hr com.jo com.kw com.kz com.lb com.lv com.mk com.mo com.mt com.mx com.my com.ng com.ni com.om com.pa com.pe com.ph com.pk com.pl com.pt com.py com.qa com.ro com.ru com.sa com.se com.sg com.sv com.tr com.tt com.tw com.ua com.uy com.uz com.ve gov.cn gov.tr gov.uk me.uk net.au net.cn net.eg net.pe net.sa net.tr or.at or.kr or.th org.au org.cn org.il org.pe org.sa org.tr org.uk org.za "
+# Registrable apex of a hostname. The public_suffix gem (installed in the image
+# with CeWL) is authoritative and used when present; the suffix list above is a
+# fallback for hosts without it, limited to suffixes the Public Suffix List
+# actually lists as public suffixes (validated against the gem). crt.name's
+# ?apex= expects the registrable domain and answers HTTP 400 for a deeper name.
+_registrable_apex_psl() {
+    command -v ruby &>/dev/null || return 1
+    local out
+    out=$(ruby -rpublic_suffix -e 'print PublicSuffix.domain(ARGV[0].to_s.sub(/\.$/, "").downcase)' "$1" 2>/dev/null) || return 1
+    [[ -n "$out" ]] || return 1
+    printf '%s\n' "$out"
+}
+
 registrable_apex() {
-    local host="${1%.}"
+    local host
+    host=$(printf '%s' "${1%.}" | tr '[:upper:]' '[:lower:]')
+    local _psl
+    if [[ "${_METHO_APEX_USE_PSL:-1}" != "0" ]] && _psl=$(_registrable_apex_psl "$host"); then
+        printf '%s\n' "$_psl"
+        return
+    fi
     local IFS='.'
     local -a parts=()
     read -ra parts <<< "$host"
@@ -1023,6 +1053,15 @@ PARALLEL_HOSTS="${PARALLEL_HOSTS:-5}"
 # merge_per_domain_dns combines them into the global TSV. I/O-bound workloads
 # (DNS, HTTP) tolerate higher concurrency than CPU-bound ones.
 PARALLEL_DOMAINS="${PARALLEL_DOMAINS:-3}"
+# Phase 1 has two halves. Passive (Stage 1-2: subfaster, crt.name, GitHub, AXFR,
+# Waymore) is third-party APIs and archives that tolerate many domains at once.
+# Active (Stage 3-7: DNS resolution and HTTP probing of the target, brute force,
+# dnsgen, crawling) is what the target and the network actually feel. Each pool
+# size defaults to --parallel-domains (the old behaviour); set them apart, e.g.
+# --passive-parallel-domains 3 --active-parallel-domains 1, to run passive work
+# in parallel while every domain's active work stays serial.
+PASSIVE_PARALLEL_DOMAINS="${PASSIVE_PARALLEL_DOMAINS:-}"
+ACTIVE_PARALLEL_DOMAINS="${ACTIVE_PARALLEL_DOMAINS:-}"
 # DoH proxy worker pool default: sized to the in-flight dnsx demand
 # (parallel-domains × dnsx threads, +50% headroom) instead of a fixed 128 that
 # starved 3-domain runs. --doh-proxy-threads or the env var wins if set.
@@ -1276,6 +1315,8 @@ parse_args() {
             --threads)        _require_int "$1" "$2"; THREADS="$2"; shift 2 ;;
             --parallel-hosts) _require_int "$1" "$2"; PARALLEL_HOSTS="$2"; shift 2 ;;
             --parallel-domains) _require_int "$1" "$2"; PARALLEL_DOMAINS="$2"; shift 2 ;;
+            --passive-parallel-domains) _require_int "$1" "$2"; PASSIVE_PARALLEL_DOMAINS="$2"; shift 2 ;;
+            --active-parallel-domains) _require_int "$1" "$2"; ACTIVE_PARALLEL_DOMAINS="$2"; shift 2 ;;
             --doh-proxy-threads) _require_int "$1" "$2"; DOH_PROXY_THREADS="$2"; shift 2 ;;
             --domain-timeout) _require_int "$1" "$2"; DOMAIN_TIMEOUT="$2"; shift 2 ;;
             --rate-limit)     _require_int "$1" "$2"; RATE_LIMIT="$2"; shift 2 ;;
@@ -1335,7 +1376,15 @@ parse_args() {
                 echo "                            --with-cloud-enum). dnsx concurrency is transport-aware — see"
                 echo "                            DNSX_THREADS_DOH/_UDP; dnsx rate is --dns-rate-limit"
                 echo "  --parallel-hosts N         Hosts crawled in parallel per tool (default: 5)"
-                echo "  --parallel-domains N       Root domains processed in parallel in Phase 1 (default: 1)."
+                echo "  --parallel-domains N       Root domains processed in parallel in Phase 1 (default: 3; use 1 for a single-worker run)."
+                echo "  --passive-parallel-domains N  Domains whose PASSIVE phase (subfaster, crt.name, GitHub,"
+                echo "                            AXFR, Waymore) may run at once (default: --parallel-domains,"
+                echo "                            capped at PASSIVE_PARALLEL_MAX=16; third-party sources)."
+                echo "  --active-parallel-domains N   Domains whose ACTIVE phase (DNS resolution + httpx, brute"
+                echo "                            force, dnsgen, crawl, rounds) may run at once (default:"
+                echo "                            --parallel-domains, bounded by --rate-limit and --dns-rate-limit;"
+                echo "                            1 keeps all active stages serial; the pool takes the lowest"
+                echo "                            root-list index whose passive phase has finished)."
                 echo "                            The HTTP budget is divided across workers; keep 1 for low rates"
                 echo "  --doh-proxy-threads N      Concurrent DoH requests the local proxy may have in"
                 echo "                            flight (default: 128). Size it to at least"
@@ -1346,9 +1395,9 @@ parse_args() {
                 echo "                            (aggregate across parallel domain workers). Default: 5"
                 echo "                            dnsx uses --dns-rate-limit; port scans use --port-scan-rate"
                 echo "  --httpx-threads N         httpx threads per process (default: 150, hard maximum"
-                echo "                            ${HTTPX_THREADS_MAX}). Capped to the effective per-process rate"
-                echo "                            so low rate limits do not burst; values above the maximum"
-                echo "                            are clamped and reported, not honoured silently."
+                echo "                            ${HTTPX_THREADS_MAX}). On DoH capped to HTTPX_THREADS_DOH; the"
+                echo "                            rate limit paces requests. Values above the maximum are"
+                echo "                            clamped and reported, not honoured silently."
                 echo "  --cewl-max-hosts N        Max live hosts CeWL may crawl for the brute-force"
                 echo "                            wordlist (default: 300; 0=unlimited)"
                 echo "  --crawl-max-hosts N       Max live hosts Katana/SubDomainizer may crawl"
@@ -1635,6 +1684,10 @@ checkpoint() {
 # ── Directory Setup ──────────────────────────────────────────────────────────
 setup_dirs() {
     mkdir -p "${OUTPUT_DIR}"/{phase1,phase2,phase3,final,config}
+    # Absolute from here on: per-domain workers cd into their own directories, so a
+    # relative --output (./out) would make paths like the split-pipeline queue
+    # unresolvable from a worker that changed directory.
+    OUTPUT_DIR="$(cd "${OUTPUT_DIR}" && pwd)"
     # A port file left by a previous run would let the readiness wait below
     # succeed instantly against a proxy that is not running, which is how you
     # get a whole run resolving against a dead port.
@@ -1979,12 +2032,14 @@ httpx_probe() {
     # the shared proxy pool. Widen the timeout and cap concurrency on DoH only.
     local _httpx_timeout _httpx_threads
     _httpx_timeout=$(_httpx_probe_timeout "$_httpx_on_doh")
-    _httpx_threads=$(_httpx_probe_threads "$_httpx_on_doh")
-    # Keep concurrency at or below the per-process rate. At 5 rps, 150 threads
-    # could open a burst of concurrent connections before the rate limiter
-    # paces them; capping threads makes the target-facing rate real.
-    (( _httpx_threads > _rl )) && _httpx_threads=$_rl
-    (( _httpx_threads < 1 )) && _httpx_threads=1
+    # Threads are deliberately NOT clipped to the rate any more. Threads bound
+    # how many requests can be in flight; the rate limit (-rate-limit) bounds
+    # how fast they leave, and httpx paces every request through it. Clipping
+    # threads to a low rate turned a 25s per-host timeout into the throughput
+    # limit: at --rate-limit 20 with 20 threads a dead host held a thread for
+    # 25s, giving ~0.8 targets/s regardless of the rate — on a real run
+    # mcd.com's 2,557 targets hit the 3600s cap with 700 hosts probed.
+    _httpx_threads=$(_httpx_effective_threads "$_httpx_on_doh")
     (( _httpx_on_doh == 1 )) && log_info "httpx: DoH transport — ${_httpx_threads} threads, ${_httpx_timeout}s per-request timeout (DNS resolves through the local proxy)"
 
     # Bound the round. See HTTPX_TIMEOUT_MAX for why this did not exist before:
