@@ -73,6 +73,10 @@ t "apex fallback: unknown suffix falls back to the last two labels" "example.zz"
 # Query-type multiplier: dnsgen resolution asks A + CNAME (3 with wildcard probes).
 t "scaled cap: single query type" "600" "$(DNSX_TIMEOUT=0 _dnsx_scaled_cap 3000 1)"
 t "scaled cap: query-type multiplier applies" "1800" "$(DNSX_TIMEOUT=0 _dnsx_scaled_cap 3000 3)"
+# The resolve pass sizes its window for 4 queries per name (A+AAAA+CNAME + the
+# status query); sizing for 1 left the status pass no time on large batches.
+t "resolve pass budgets its window for 4 queries per name" "1" \
+  "$(grep -c '_dnsx_scaled_cap "$pending_count" 4' "${SCRIPT_DIR}/lib/canonical_dns.sh")"
 
 # ── dnsgen ranking + cap ──
 DGMP="$(mktemp -d)"
