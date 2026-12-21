@@ -406,7 +406,7 @@ process_domain() {
     if [[ "${CANONICAL_LAST_RESOLVED:-0}" -eq 0 \
           && $(( ${CANONICAL_LAST_BOGON:-0} + ${CANONICAL_LAST_TIMEOUT:-0} )) -ge 5 ]]; then
         _dns_dead=1
-        log_warn "DNS looks BROKEN for $domain: 0 resolved, ${CANONICAL_LAST_BOGON:-0} bogon / ${CANONICAL_LAST_TIMEOUT:-0} timeout"
+        log_warn "DNS looks BROKEN for $domain: 0 resolved, ${CANONICAL_LAST_BOGON:-0} bogon / ${CANONICAL_LAST_TIMEOUT:-0} timeout (${CANONICAL_LAST_NO_RECORDS:-0} answered with no records, not counted)"
         log_warn "  Likely a fake-IP VPN hijacking UDP/53 (198.18.x.x) or blocked public resolvers."
         log_warn "  Skipping brute-force + dnsgen for $domain (cannot resolve). Fix DNS (disconnect VPN / use TCP resolvers) and re-run."
     fi
@@ -644,7 +644,31 @@ WORDBASE
             _record_truncation "$domain" "dnsx-bruteforce" "hit its ${_bf_timeout}s cap — brute-force coverage is partial"
             log_warn "dnsx bruteforce was KILLED at its ${_bf_timeout}s cap — coverage is PARTIAL (see ${bruteforce_log})"
             tail -5 "$bruteforce_log" 2>/dev/null | sed 's/^/    /'
-        elif [[ "$bruteforce_exit" -ne 0 ]]; then
+        fi
+        # Salvage hits dnsx printed before it was killed. `-o` is buffered, so a
+        # capped run left found names in the debug log (stdout) while
+        # shuffledns_results.txt was empty — on a real run two roots lost their
+        # only brute hits that way. Keep only lines that are a hostname of THIS
+        # domain (dnsx -silent prints bare names; warnings carry brackets/spaces).
+        if [[ "$bruteforce_exit" -ne 0 && -s "$bruteforce_log" ]]; then
+            local _salvage="${bruteforce_log}.hits"
+            awk -v d="$domain" '
+                { h = tolower($1); sub(/\.$/, "", h) }
+                h ~ /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/ &&
+                (h == tolower(d) || substr(h, length(h) - length(d)) == "." tolower(d)) { print h }
+            ' "$bruteforce_log" | sort -u > "$_salvage"
+            if [[ -s "$_salvage" ]]; then
+                local _before_n _after_n _salv_n
+                _before_n=$(wc -l < shuffledns_results.txt 2>/dev/null | tr -d ' ')
+                cat "$_salvage" >> shuffledns_results.txt
+                sort -u shuffledns_results.txt -o shuffledns_results.txt || true
+                _after_n=$(wc -l < shuffledns_results.txt | tr -d ' ')
+                _salv_n=$(( _after_n - _before_n ))
+                (( _salv_n > 0 )) && log_info "dnsx bruteforce: salvaged ${_salv_n} hit(s) from the debug log that the killed writer had not flushed"
+            fi
+            rm -f "$_salvage"
+        fi
+        if [[ "$bruteforce_exit" -ne 0 ]] && ! _was_capped "$bruteforce_exit"; then
             log_warn "dnsx bruteforce exited with code ${bruteforce_exit} — see ${bruteforce_log}"
             tail -5 "$bruteforce_log" 2>/dev/null | sed 's/^/    /'
         fi
@@ -783,9 +807,17 @@ WORDBASE
             local _dg_cap="${DNSGEN_MAX_OUTPUT_BYTES:-524288}"
             local _dg_raw="dnsgen_permutations.raw"
             case $- in *e*) _dg_prev_e=1; set +e;; esac
+            # dnsgen's own output order is arbitrary (hash/set order), so a
+            # byte cut kept an arbitrary slice of the permutations — on a real
+            # run 38 roots were truncated this way. Give the generator headroom
+            # (4x the cap), then rank the complete set: names sharing more
+            # labels with the seeds come first, and the byte cap is applied to
+            # that ranked list. The cap still bounds what gets RESOLVED (the
+            # expensive part); what gets DROPPED is now the least plausible.
+            local _dg_rawcap=$(( _dg_cap * 4 ))
             timeout "${DNSGEN_TIMEOUT:-120}" dnsgen dnsgen_input.txt \
                 < /dev/null 2>/dev/null \
-                | head -c "$_dg_cap" > "$_dg_raw"
+                | head -c "$_dg_rawcap" > "$_dg_raw"
             _dg_rc=${PIPESTATUS[0]}
             [[ "$_dg_prev_e" == 1 ]] && set -e
             if _was_capped "$_dg_rc"; then
@@ -801,10 +833,49 @@ WORDBASE
             local _dg_bytes
             _dg_bytes=$(wc -c < "$_dg_raw" 2>/dev/null | tr -d '[:space:]')
             rm -f "$_dg_raw"
-            if [[ "${_dg_bytes:-0}" -ge "$_dg_cap" ]]; then
-                _record_truncation "$domain" "dnsgen-output" "candidate list hit DNSGEN_MAX_OUTPUT_BYTES=${_dg_cap} — permutations truncated"
-                log_warn "dnsgen output hit its ${_dg_cap}-byte cap — the permutation set is TRUNCATED"
+            if [[ "${_dg_bytes:-0}" -ge "$_dg_rawcap" ]]; then
+                log_warn "dnsgen produced more than $(( _dg_rawcap / 1024 ))KB of permutations — the generator stream itself was cut"
                 [[ -s dnsgen_permutations.txt ]] && sed -i '$ d' dnsgen_permutations.txt 2>/dev/null || true
+            fi
+            if [[ -s dnsgen_permutations.txt && "$(wc -c < dnsgen_permutations.txt | tr -d ' ')" -gt "$_dg_cap" ]]; then
+                # Rank by label overlap with the seeds (more shared labels = more
+                # plausible), plus a small bonus for novel labels whose words appear
+                # inside seed labels (dev-staging vs staging-dev), then name. Take the
+                # most plausible permutations that fit the byte cap. Deterministic.
+                local _dg_dropped=""
+                awk -v seeds_file="dnsgen_input.txt" '
+                    BEGIN {
+                        while ((getline sd < seeds_file) > 0) {
+                            sl = tolower(sd); n = split(sl, p, ".")
+                            for (i = 1; i <= n; i++) labels[p[i]] = 1
+                        }
+                        close(seeds_file)
+                    }
+                    {
+                        h = tolower($0); n = split(h, p, ".")
+                        shared = 0; novel = ""
+                        for (i = 1; i <= n; i++) { if (p[i] in labels) shared++; else novel = novel " " p[i] }
+                        sc = shared * 100
+                        m = split(novel, w, " ")
+                        for (j = 1; j <= m; j++) {
+                            ww = w[j]
+                            for (lb in labels) if (index("-" lb "-", "-" ww "-")) { sc += 5; break }
+                        }
+                        printf "%06d\t%s\n", 100000 - sc, h
+                    }
+                ' dnsgen_permutations.txt | sort -t "$(printf '\t')" -k1,1n -k2,2 | cut -f2 \
+                    | awk -v cap="$_dg_cap" '
+                        BEGIN { b = 0; d = 0 }
+                        { if (b + length($0) + 1 > cap) { d++; next } print; b += length($0) + 1 }
+                        END { print d > "/dev/stderr" }
+                    ' > dnsgen_permutations.kept 2> dnsgen_permutations.dropped
+                _dg_dropped=$(tr -d '[:space:]' < dnsgen_permutations.dropped)
+                mv dnsgen_permutations.kept dnsgen_permutations.txt
+                rm -f dnsgen_permutations.dropped
+                if [[ "${_dg_dropped:-0}" -gt 0 ]]; then
+                    _record_truncation "$domain" "dnsgen-output" "candidate list hit DNSGEN_MAX_OUTPUT_BYTES=${_dg_cap} — ${_dg_dropped} least-plausible permutation(s) were not resolved"
+                    log_warn "dnsgen output hit its ${_dg_cap}-byte cap after ranking — ${_dg_dropped} least-plausible permutation(s) dropped"
+                fi
             fi
 
             if [[ -s dnsgen_permutations.txt ]]; then
@@ -821,6 +892,25 @@ WORDBASE
                 # DNS rate so a large set is not killed prematurely.
                 local _resolve_timeout
                 _resolve_timeout=$(_dnsx_scaled_cap "$perm_count")
+
+                # Skip permutations already present in the canonical dataset: resolving
+                # them again returns the same answer and adds nothing.
+                local _known_tsv="${CANONICAL_DNS_TSV:-${OUTPUT_DIR}/canonical_dns.tsv}"
+                if [[ -s "$_known_tsv" ]]; then
+                    local _before_perm _after_perm
+                    _before_perm=$perm_count
+                    awk -F'\t' 'NR==FNR { if (FNR > 1 && $1 != "") known[tolower($1)] = 1; next }
+                                { if (!(tolower($0) in known)) print }' "$_known_tsv" dnsgen_permutations.txt > dnsgen_permutations.new \
+                        && mv dnsgen_permutations.new dnsgen_permutations.txt
+                    _after_perm=$(wc -l < dnsgen_permutations.txt 2>/dev/null | tr -d ' ')
+                    if [[ "${_before_perm:-0}" -gt "${_after_perm:-0}" ]]; then
+                        log_info "  dnsgen: skipped $(( _before_perm - _after_perm )) permutation(s) already in the canonical dataset"
+                    fi
+                    perm_count=$_after_perm
+                    if (( perm_count == 0 )); then
+                        : > dnsgen_results.txt
+                    fi
+                fi
 
                 local _perm_rc=0
                 timeout "$_resolve_timeout" dnsx \

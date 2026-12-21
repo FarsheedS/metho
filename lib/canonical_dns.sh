@@ -15,7 +15,10 @@
 #   A                   semicolon-separated IPv4 addresses
 #   AAAA                semicolon-separated IPv6 addresses
 #   CNAME               semicolon-separated CNAME targets
-#   resolution_status   resolved | cname_only | nxdomain | timeout | bogon | pending
+#   resolution_status   resolved | cname_only | nxdomain | no_records | timeout | bogon | pending
+#                       (no_records = the resolver answered with no address; some DoH
+#                       resolvers return NOERROR + zero answers for a nonexistent name
+#                       instead of NXDOMAIN, so it is "asked and got nothing", not a timeout)
 #                       (resolved = has at least one A/AAAA address; cname_only =
 #                        a CNAME answer with no address, i.e. a dangling-CNAME /
 #                        takeover candidate held out of the probe set)
@@ -239,6 +242,23 @@ _dnsx_resolve_to() {
         -t "$(_dnsx_threads)" \
         -rl "$(_dnsx_rate_limit)" \
         2>>"${out}.stderr" >> "$out" || rc=$?
+    # A second, status-only view of the same batch (-resp, no record-type
+    # flags). With -a -aaaa -cname a name that has no such record produces NO
+    # line at all — indistinguishable from a timeout in the JSON above. The
+    # status pass emits a line with status_code for every name the resolver
+    # ANSWERED: "NOERROR" with no records (a resolver's way of saying "nothing
+    # exists here", Google DoH does this for empty zones) or "NXDOMAIN". No
+    # line means the resolver never replied — a real timeout. The merge below
+    # turns these into no_records / nxdomain. The proxy's answer cache makes
+    # the repeat queries free when they land within its lifetime.
+    timeout "$cap" dnsx \
+        -silent -resp -json \
+        -retry 1 \
+        -r "$resolver" \
+        -timeout "$(_dnsx_query_timeout)" \
+        -t "$(_dnsx_threads)" \
+        -rl "$(_dnsx_rate_limit)" \
+        < "$input" 2>>"${out}.stderr" >> "${out}.status" || true
     return "$rc"
 }
 
@@ -378,6 +398,8 @@ canonical_dns_resolve_pending() {
     # not "many names resolved": a corpus harvested from Certificate
     # Transparency is legitimately about half NXDOMAIN, and treating that as
     # failure would disable the retry that recovers genuinely lost hosts.
+    # "no_records" rows (the resolver ANSWERED with nothing there) are never
+    # retried: like nxdomain they are a settled answer, not a lost one.
     if [[ "${1:-}" == "include_timeouts" && "${METHO_DNS_WORKING:-0}" == "1" ]]; then
         awk -F'\t' '$7 == "pending" || $7 == "timeout" {print $1}' "$tsv" > "$pending_file"
     else
@@ -389,7 +411,7 @@ canonical_dns_resolve_pending() {
 
     if [[ "$pending_count" -eq 0 ]]; then
         log_info "Canonical DNS: no pending hostnames to resolve"
-        rm -f "$pending_file" "$dnsx_json"
+        rm -f "$pending_file" "$dnsx_json" "${dnsx_json}.status"
         return
     fi
 
@@ -405,7 +427,7 @@ canonical_dns_resolve_pending() {
 
     if ! command -v dnsx &>/dev/null; then
         log_error "dnsx not found — cannot resolve pending hostnames"
-        rm -f "$pending_file" "$dnsx_json"
+        rm -f "$pending_file" "$dnsx_json" "${dnsx_json}.status"
         return 1
     fi
 
@@ -461,7 +483,14 @@ canonical_dns_resolve_pending() {
     local _transport="${DNS_TRANSPORT_LABEL:-${DNS_MODE}}"
 
     if [[ "$_failed_n" -ge "$pending_count" && "$pending_count" -gt 0 ]]; then
-        log_warn "dnsx failed to resolve ${_failed_n}/${pending_count} hosts — the resolver list (${_primary}) is unreachable from this network"
+        # A batch of one or two hosts that all miss is ordinary DNS loss, not an
+        # unreachable resolver list. Only a batch at/above the health floor is
+        # evidence about the transport.
+        if (( pending_count >= _min_batch )); then
+            log_warn "dnsx failed to resolve ${_failed_n}/${pending_count} hosts — the resolver list (${_primary}) is unreachable from this network"
+        else
+            log_info "dnsx failed to resolve ${_failed_n}/${pending_count} host(s) in a tiny batch — too small to judge the transport"
+        fi
     fi
 
     # ── Transport escalation ────────────────────────────────────────────────
@@ -522,10 +551,35 @@ canonical_dns_resolve_pending() {
     # TSV once per dnsx JSON line (O(N×M) full-file rewrites — tens of
     # minutes on a large corpus). jq pre-parses the JSONL ONCE into a flat
     # host\tA\tAAAA\tCNAME\tstatus map; awk then joins in one pass.
-    awk -F'\t' -v OFS='\t' '
-        $7 == "pending" { $7 = "timeout" }
+    # Hosts the status pass found the resolver ANSWERED (any line with a
+    # status_code that produced no A/AAAA/CNAME): the resolver replied, there is
+    # nothing at this name. They become "no_records", not "timeout".
+    local answered_map="${tsv}.answered_map"
+    : > "$answered_map"
+    local nx_map_status="${tsv}.nx_map_status"
+    : > "$nx_map_status"
+    if [[ -s "${dnsx_json}.status" ]]; then
+        # NXDOMAIN is a settled answer too: label it now instead of waiting for the
+        # later rcode pass (which on a NOERROR-for-everything resolver never fires).
+        jq -r 'select((.status_code // "") == "NXDOMAIN") | .host | ascii_downcase | sub("^[*][.]"; "") | sub("[.]$"; "")' \
+            "${dnsx_json}.status" 2>/dev/null | sort -u > "$nx_map_status" || : > "$nx_map_status"
+        jq -r 'select((.status_code // "") != "" and (.status_code // "") != "NXDOMAIN") | .host | ascii_downcase | sub("^[*][.]"; "") | sub("[.]$"; "")' \
+            "${dnsx_json}.status" 2>/dev/null | sort -u > "$answered_map" || : > "$answered_map"
+    fi
+    awk -F'\t' -v OFS='\t' -v ANS_FILE="$answered_map" -v NX_FILE="$nx_map_status" '
+        BEGIN {
+            while ((getline a < ANS_FILE) > 0) if (a != "") answered[a] = 1; close(ANS_FILE)
+            while ((getline n < NX_FILE) > 0) if (n != "") nxans[n] = 1; close(NX_FILE)
+        }
+        $7 == "pending" { $7 = (($1 in nxans) ? "nxdomain" : (($1 in answered) ? "no_records" : "timeout")) }
         { print }
     ' "$tsv" > "${tsv}.pre_resolve"
+    rm -f "$nx_map_status"
+    if [[ -s "$answered_map" ]]; then
+        n_ans=$(wc -l < "$answered_map" | tr -d ' ')
+        log_info "Canonical DNS: ${n_ans}/${pending_count} pending hostname(s) were answered with no address (no_records — the resolver replied; not a timeout)"
+    fi
+    rm -f "$answered_map" "${dnsx_json}.status"
 
     if [[ -s "$dnsx_json" ]]; then
         local dnsx_map="${tsv}.dnsx_map"
@@ -721,15 +775,16 @@ canonical_dns_resolve_pending() {
     ' "$tsv" > "${tsv}.bogon_filtered" && mv "${tsv}.bogon_filtered" "$tsv"
 
     # Report
-    local resolved=0 nxdomain=0 timeout=0 bogon=0 still_pending=0 cname_only=0
+    local resolved=0 nxdomain=0 timeout=0 bogon=0 still_pending=0 cname_only=0 no_records=0
     resolved=$(awk -F'\t' '$7 == "resolved" {count++} END {print count+0}' "$tsv")
     cname_only=$(awk -F'\t' '$7 == "cname_only" {count++} END {print count+0}' "$tsv")
     nxdomain=$(awk -F'\t' '$7 == "nxdomain" {count++} END {print count+0}' "$tsv")
+    no_records=$(awk -F'\t' '$7 == "no_records" {count++} END {print count+0}' "$tsv")
     timeout=$(awk -F'\t' '$7 == "timeout" {count++} END {print count+0}' "$tsv")
     bogon=$(awk -F'\t' '$7 == "bogon" {count++} END {print count+0}' "$tsv")
     still_pending=$(awk -F'\t' '$7 == "pending" {count++} END {print count+0}' "$tsv")
 
-    log_success "Canonical DNS: resolved=$resolved, cname_only=$cname_only, nxdomain=$nxdomain, timeout=$timeout, bogon=$bogon, pending=$still_pending"
+    log_success "Canonical DNS: resolved=$resolved, cname_only=$cname_only, nxdomain=$nxdomain, no_records=$no_records, timeout=$timeout, bogon=$bogon, pending=$still_pending"
 
     # Expose last-pass counts so callers can detect a dead-DNS environment
     # (fake-IP VPN or unreachable resolvers: nothing resolves, everything
@@ -738,6 +793,7 @@ canonical_dns_resolve_pending() {
     CANONICAL_LAST_RESOLVED=$resolved
     CANONICAL_LAST_BOGON=$bogon
     CANONICAL_LAST_TIMEOUT=$timeout
+    CANONICAL_LAST_NO_RECORDS=$no_records
 
     # ── DNS-health gate for include_timeouts retries ────────────────────────
     # "Healthy" means the TRANSPORT answered the queries — not that many names
@@ -829,7 +885,7 @@ canonical_dns_resolve_pending() {
         log_info "  Reported in: $tsv (resolution_status=cname_only)"
     fi
 
-    rm -f "$pending_file" "$dnsx_json"
+    rm -f "$pending_file" "$dnsx_json" "${dnsx_json}.status"
 }
 
 # ── Distinguish "this name does not exist" from "we could not ask" ─────────────
@@ -1292,6 +1348,7 @@ merge_per_domain_dns() {
             function status_rank(s) {
                 if (s == "resolved") return 1
                 if (s == "cname_only") return 2
+                if (s == "no_records") return 3
                 if (s == "nxdomain") return 3
                 if (s == "timeout") return 4
                 if (s == "pending") return 5

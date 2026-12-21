@@ -359,6 +359,17 @@ _httpx_probe_threads() {
     fi
 }
 
+# Final httpx thread count: the transport's pool share, bounded by the ceiling
+# (HTTPX_THREADS_MAX) and at least 1. Independent of the rate limit — see the
+# call site for why. Pure and unit-testable.
+_httpx_effective_threads() {
+    local t
+    t=$(_httpx_probe_threads "${1:-0}")
+    (( t > HTTPX_THREADS_MAX )) && t=$HTTPX_THREADS_MAX
+    (( t < 1 )) && t=1
+    echo "$t"
+}
+
 # Does the proxy actually resolve? A listening socket is not enough — the
 # proxy can be up while every endpoint is blocked.
 _doh_proxy_answers() {
@@ -633,9 +644,27 @@ filter_in_scope_hostnames() {
 # target scope actually contains (co.uk, com.tr, co.za, co.tz, co.ke, co.mz,
 # co.ls, com.eg, ...) plus common extras. Single-label TLDs fall through to
 # last-two-labels. Callers still filter results to the exact in-scope host.
-_METHO_MULTI_SUFFIXES=" co.uk org.uk gov.uk ac.uk me.uk com.tr net.tr org.tr gov.tr co.za org.za co.tz co.ke co.mz com.mz co.ls com.eg net.eg co.nz com.au net.au org.au co.in co.id com.br com.mx co.jp com.sg com.my "
+_METHO_MULTI_SUFFIXES=" co.uk org.uk gov.uk ac.uk me.uk com.tr net.tr org.tr gov.tr co.za org.za co.tz co.ke co.mz com.mz co.ls com.eg net.eg co.nz com.au net.au org.au co.in co.id com.br com.mx co.jp com.sg com.my co.kr or.kr com.cn net.cn org.cn gov.cn co.th or.th ac.th com.co com.ph com.pk com.tt com.tw com.uy com.ve co.cr com.ar com.pe com.ec com.py com.bo com.do com.gt com.sv com.hn com.ni com.pa co.ve net.pe org.pe com.pt co.il org.il com.hk com.mo co.ma com.ng co.ug co.zw co.bw co.ao co.ve com.kw com.qa com.bh com.om com.lb com.jo com.sa com.ae net.sa org.sa com.cy com.mt com.gr com.pl co.at or.at com.ru com.ua com.by com.kz com.uz com.ge com.az com.am com.ro com.hr com.si com.sk com.hu com.cz com.bg com.rs com.ba com.mk com.al com.ee com.lv com.lt com.fi com.se com.no com.dk com.is com.ie com.be com.fr com.de com.es com.it com.nl com.lu com.ch com.at com.li "
+# Registrable apex of a hostname. The suffix list above covers the common
+# multi-label public suffixes; the public_suffix gem (installed in the image
+# for CeWL) is used when present, so a suffix the list misses (mcdonalds.co.kr,
+# mcdonalds.com.cn, ...) still yields the registrable domain instead of a label
+# that crt.name rejects with HTTP 400.
+_registrable_apex_psl() {
+    command -v ruby &>/dev/null || return 1
+    local out
+    out=$(ruby -rpublic_suffix -e 'print PublicSuffix.domain(ARGV[0].to_s.sub(/\.$/, "").downcase)' "$1" 2>/dev/null) || return 1
+    [[ -n "$out" ]] || return 1
+    printf '%s\n' "$out"
+}
+
 registrable_apex() {
     local host="${1%.}"
+    local _psl
+    if [[ "$_METHO_APEX_USE_PSL:-1" != "0" ]] && _psl=$(_registrable_apex_psl "$host"); then
+        printf '%s\n' "$_psl"
+        return
+    fi
     local IFS='.'
     local -a parts=()
     read -ra parts <<< "$host"
@@ -1980,11 +2009,14 @@ httpx_probe() {
     local _httpx_timeout _httpx_threads
     _httpx_timeout=$(_httpx_probe_timeout "$_httpx_on_doh")
     _httpx_threads=$(_httpx_probe_threads "$_httpx_on_doh")
-    # Keep concurrency at or below the per-process rate. At 5 rps, 150 threads
-    # could open a burst of concurrent connections before the rate limiter
-    # paces them; capping threads makes the target-facing rate real.
-    (( _httpx_threads > _rl )) && _httpx_threads=$_rl
-    (( _httpx_threads < 1 )) && _httpx_threads=1
+    # Threads are deliberately NOT clipped to the rate any more. Threads bound
+    # how many requests can be in flight; the rate limit (-rate-limit) bounds
+    # how fast they leave, and httpx paces every request through it. Clipping
+    # threads to a low rate turned a 25s per-host timeout into the throughput
+    # limit: at --rate-limit 20 with 20 threads a dead host held a thread for
+    # 25s, giving ~0.8 targets/s regardless of the rate — on a real run
+    # mcd.com's 2,557 targets hit the 3600s cap with 700 hosts probed.
+    _httpx_threads=$(_httpx_effective_threads "$_httpx_on_doh")
     (( _httpx_on_doh == 1 )) && log_info "httpx: DoH transport — ${_httpx_threads} threads, ${_httpx_timeout}s per-request timeout (DNS resolves through the local proxy)"
 
     # Bound the round. See HTTPX_TIMEOUT_MAX for why this did not exist before:

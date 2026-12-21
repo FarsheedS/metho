@@ -116,6 +116,49 @@ def build_query(name: str, qtype: int = 1) -> bytes:
     return header + qname + struct.pack(">HH", qtype, 1)
 
 
+def _skip_name(msg: bytes, offset: int) -> int:
+    """Offset just past a DNS name at `offset` (handles compression pointers)."""
+    while offset < len(msg):
+        length = msg[offset]
+        if length == 0:
+            return offset + 1
+        if length & 0xC0 == 0xC0:          # compression pointer: 2 bytes, ends the name
+            return offset + 2
+        offset += 1 + length
+    return offset
+
+
+def cache_ttl(response: bytes, max_ttl: float) -> float:
+    """Seconds a DNS response may be cached: the smallest RR TTL in the answer,
+    clamped to `max_ttl`. 0 means "do not cache" (malformed, truncated, an
+    error rcode, or an empty answer)."""
+    if len(response) < 12 or response[2] & _TRUNCATED_FLAG:
+        return 0.0
+    rcode = response[3] & 0x0F
+    # Empty answers (NODATA / NXDOMAIN / referrals) live in the negative cache,
+    # where they expire by SOA MINIMUM, not by the SOA's TTL field — never cache them.
+    if rcode != 0 or struct.unpack(">H", response[6:8])[0] == 0:
+        return 0.0
+    qd, an, ns, ar = struct.unpack(">HHHH", response[4:12])
+    offset = 12
+    for _ in range(qd):
+        offset = _skip_name(response, offset) + 4
+    ttls: list[int] = []
+    for _ in range(an + ns + ar):
+        if offset + 10 > len(response):
+            break
+        offset = _skip_name(response, offset)
+        if offset + 10 > len(response):
+            break
+        ttl = struct.unpack(">I", response[offset + 4:offset + 8])[0]
+        ttls.append(ttl)
+        rdlen = struct.unpack(">H", response[offset + 8:offset + 10])[0]
+        offset += 10 + rdlen
+    if not ttls:
+        return 0.0
+    return float(max(1, min(min(ttls), int(max_ttl))))
+
+
 def probe_endpoints(endpoints, timeout: float) -> dict[str, bool]:
     """Return {url: answered}. Used at startup (and by --probe) to learn which
     endpoints are usable from THIS network before the run depends on them."""
@@ -234,6 +277,7 @@ class Stats:
         self.queries = 0
         self.answered = 0
         self.dropped = 0
+        self.cache_hits = 0
         self.endpoint_errors: dict[str, int] = {}
 
     def bump(self, field: str, n: int = 1) -> None:
@@ -248,6 +292,10 @@ class Stats:
     def snapshot(self) -> tuple[int, int, int, dict[str, int]]:
         with self.lock:
             return self.queries, self.answered, self.dropped, dict(self.endpoint_errors)
+
+    def cache_hit_rate(self) -> int:
+        with self.lock:
+            return self.cache_hits
 
 
 class DohProxy:
@@ -270,6 +318,16 @@ class DohProxy:
             cooldown=float(os.environ.get("DOH_COOLDOWN", "60")),
         )
         self._stop = threading.Event()
+        cache_size = int(os.environ.get("DOH_CACHE_SIZE", "50000"))
+        cache_on = os.environ.get("DOH_CACHE", "1") != "0" and cache_size > 0
+        self._cache: dict[bytes, tuple[float, bytes]] | None = {} if cache_on else None
+        self._cache_lock = threading.Lock()
+        self._cache_size = max(1, cache_size)
+        # Short absolute lifetime: the repeated queries this removes arrive
+        # seconds apart (the resolve pass, the status pass, httpx right after),
+        # and an answer older than this is simply fetched again. TTL of the
+        # answer still bounds it from above.
+        self._cache_max_ttl = float(os.environ.get("DOH_CACHE_TTL", "45"))
 
     # ── HTTP plumbing ───────────────────────────────────────────────────────
     def _session(self) -> requests.Session:
@@ -336,6 +394,52 @@ class DohProxy:
         return None
 
     # ── UDP server ──────────────────────────────────────────────────────────
+    # ── Response cache ──────────────────────────────────────────────────────
+    # The same (name, qtype) is asked many times in one run: every resolution
+    # pass, the NXDOMAIN settling pass, httpx, katana, wayback and the
+    # zero-answer pass all resolve the same hosts. A small positive-TTL cache
+    # removes most of those queries from the DoH endpoints.
+    #
+    # Only complete, non-truncated answers with rcode NOERROR or NXDOMAIN are
+    # cached, for min(answer TTL, DOH_CACHE_MAX_TTL) — never a failure, never
+    # SERVFAIL/REFUSED (their legitimate lifetime is seconds). The cache is
+    # bounded (oldest entries evicted) and can be disabled with DOH_CACHE=0.
+    # Cached for min(answer TTL, DOH_CACHE_TTL=45s): the duplicate queries this
+    # removes occur seconds apart (the resolve pass, its status pass, httpx and
+    # the crawlers right after). DOH_CACHE_SIZE (default 50000) bounds memory.
+    def _cache_get(self, wire: bytes) -> bytes | None:
+        if self._cache is None:
+            return None
+        key = wire[12:] if len(wire) > 12 else wire
+        now = time.monotonic()
+        with self._cache_lock:
+            hit = self._cache.get(key)
+            if hit is None:
+                return None
+            expires, response = hit
+            if expires <= now:
+                self._cache.pop(key, None)
+                return None
+            # The stored response carries the ID of the query that fetched it.
+            # dnsx rejects a reply whose ID does not match its question, so the
+            # cached bytes are re-labelled with the CALLER's ID.
+            return wire[:2] + response[2:]
+
+    def _cache_put(self, wire: bytes, response: bytes) -> None:
+        if self._cache is None or len(wire) <= 12:
+            return
+        ttl = cache_ttl(response, self._cache_max_ttl)
+        if ttl <= 0:
+            return
+        key = wire[12:]
+        now = time.monotonic()
+        with self._cache_lock:
+            if len(self._cache) >= self._cache_size and key not in self._cache:
+                # Evict the entry closest to expiry (cheap, good enough).
+                oldest = min(self._cache, key=lambda k: self._cache[k][0])
+                self._cache.pop(oldest, None)
+            self._cache[key] = (now + ttl, response)
+
     def _handle(self, sock: socket.socket, wire: bytes, addr) -> None:
         try:
             response = self.resolve(wire)
@@ -350,6 +454,7 @@ class DohProxy:
                 if len(response) > 2:
                     response[2] |= _TRUNCATED_FLAG
                 response = bytes(response[:MAX_UDP_RESPONSE])
+            self._cache_put(wire, response)
             sock.sendto(response, addr)
             self.stats.bump("answered")
         except (OSError, ValueError):
@@ -517,6 +622,15 @@ class DohProxy:
             if not wire:
                 continue
             self.stats.bump("queries")
+            cached = self._cache_get(wire)
+            if cached is not None:
+                self.stats.bump("answered")
+                self.stats.bump("cache_hits")
+                try:
+                    sock.sendto(cached, addr)
+                except OSError:
+                    pass
+                continue
             try:
                 self.pool.submit(self._handle, sock, wire, addr)
             except RuntimeError:
@@ -537,7 +651,7 @@ class DohProxy:
             worst = sorted(errors.items(), key=lambda kv: -kv[1])[:3]
             detail = "  errors=" + ", ".join(f"{k}×{v}" for k, v in worst)
         print(
-            f"[doh-proxy] queries={queries} answered={answered} dropped={dropped}{detail}",
+            f"[doh-proxy] queries={queries} answered={answered} dropped={dropped} cache_hits={self.stats.cache_hit_rate()}{detail}",
             file=sys.stderr,
             flush=True,
         )

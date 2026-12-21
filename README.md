@@ -11,7 +11,7 @@ below is wired into one or more phases (see the stage tables in
 [The Methodology](#the-methodology) for the per-phase breakdown):
 
 - [Subfaster](https://github.com/melvinsh/subfaster) — Passive subdomain enumeration (Subfinder fork, faster defaults)
-- [crt.name](https://crt.name) — Certificate Transparency log lookup
+- [crt.name](https://crt.name) — Certificate Transparency log lookup (queried with the registrable domain, resolved through the Public Suffix List so country domains like `.co.kr` or `.com.cn` do not get HTTP 400)
 - [GitHub-subdomains](https://github.com/gwen001/github-subdomains) — GitHub code search for subdomain references
 - [Waymore](https://github.com/xnl-h4ck3r/waymore) — Historical URL/subdomain discovery from Wayback/CommonCrawl/OTX/URLScan/VirusTotal
 - [CeWL](https://github.com/digininja/CeWL) — Custom wordlist generation via web spidering
@@ -59,8 +59,8 @@ For each root domain, discovers subdomains through passive enumeration, historic
 | 1 | Passive subdomain enumeration | Subfaster, crt.name, GitHub-subdomains, AXFR |
 | 2 | Historical URL/subdomain discovery | Waymore (root domains only) |
 | 3 | Consolidate + DNSx resolution + HTTPx Round 1 | dnsx, httpx |
-| 4 | Bundled subdomain wordlist (+ optional CeWL word generation) + DNS brute force | dnsx, optional CeWL (`--with-cewl`) |
-| 4b | Subdomain permutation + resolution | dnsgen, dnsx |
+| 4 | Bundled subdomain wordlist (+ optional CeWL word generation) + DNS brute force | dnsx, optional CeWL (`--with-cewl`). If dnsx is killed at its cap, hits already printed to `bruteforce.debug.log` are salvaged into the results (the `-o` writer buffers and used to lose them) |
+| 4b | Subdomain permutation + resolution | dnsgen, dnsx. Over the byte cap the generated set is ranked (label overlap with the seeds) before the cap is applied, and names already in the canonical dataset are not resolved again |
 | 5 | Consolidate + DNSx delta resolution + HTTPx Round 2 | dnsx, httpx |
 | 6 | Web crawling + JavaScript analysis | Katana (+ optional SubDomainizer via `--with-subdomainizer`) |
 | 7 | Final consolidation + DNSx delta + HTTPx Round 3 | dnsx, httpx |
@@ -107,7 +107,7 @@ Columns:
 | `A` | Semicolon-separated IPv4 addresses |
 | `AAAA` | Semicolon-separated IPv6 addresses |
 | `CNAME` | Semicolon-separated CNAME targets |
-| `resolution_status` | `resolved`, `cname_only`, `nxdomain`, `timeout`, `bogon`, or `pending` |
+| `resolution_status` | `resolved`, `cname_only`, `nxdomain`, `no_records`, `timeout`, `bogon`, or `pending` |
 
 The status vocabulary distinguishes *"this name does not exist"* from *"we could not ask"*, which matters most exactly when a run goes badly:
 
@@ -116,6 +116,7 @@ The status vocabulary distinguishes *"this name does not exist"* from *"we could
 | `resolved` | Answered with **at least one A or AAAA address** | — |
 | `cname_only` | Answered with a CNAME but no address | No — settled |
 | `nxdomain` | The resolver authoritatively says the name does not exist | No — settled, nothing was lost |
+| `no_records` | The resolver answered (e.g. NOERROR with zero answers — what Google DoH returns for a nonexistent name in an empty zone) but holds no address. Asked and got nothing; not a timeout | No — settled |
 | `timeout` | No answer of the requested types, and not confirmed NXDOMAIN | Yes, while the transport is healthy |
 | `bogon` | Resolved, but every address was reserved/private — excluded from port scanning, and from HTTP probing unless `METHO_PROBE_RESERVED=1` | No |
 | `pending` | Not yet queried | Always |
@@ -125,6 +126,8 @@ The status vocabulary distinguishes *"this name does not exist"* from *"we could
 `nxdomain` is confirmed by a pass (`dnsx -rcode nxdomain`) over the hosts still marked `timeout`. Without it a corpus that is 90% unresolved cannot be diagnosed: a run that lost 12,000 live hostnames to a broken transport produces exactly the same output as one whose corpus was genuinely 90% dead.
 
 **That pass runs in Phase 1, immediately after the first resolution round** — before any `include_timeouts` retry. It previously ran only at the top of Phase 3, so Phase 1 Stage 7 and Phase 3 Stage 1 each re-ground the whole timeout pile first. On a measured pile (240-host sample of a real run): 84% NXDOMAIN, 10% SERVFAIL, 5% NODATA. Settling first turns a ~16,000-host retry set into ~1,700 and makes each dead name cost **one** query instead of three or four. It stays conservative — only a positively confirmed NXDOMAIN is promoted, SERVFAIL and every other unconfirmed case keep the `timeout` label — so nothing is written off on a guess.
+
+**Every resolve pass also asks for the resolver's status of each name** (`dnsx -resp`, one query per name — answered from the resolver's cache in practice): a name the resolver answers `NXDOMAIN` is labelled at once, and one it answers with `NOERROR` and no records (`no_records`) is *asked and got nothing* rather than a timeout. This matters on resolvers that return NOERROR for an empty zone (Google DoH does): before, every name in such a zone was recorded as `timeout` and the run called DNS broken. `no_records` rows are settled and never retried.
 
 Re-discovery does **not** re-open a settled row. CT logs are historical, so the same dead names reappear on every run and resetting them would re-grind the entire pile, undoing the saving above. Set `METHO_NXDOMAIN_RECHECK=1` to re-open `nxdomain`, `bogon` and `cname_only` rows anyway, for when a name is genuinely expected to have come back (a decommissioned hostname reused for a new service, or a dangling CNAME whose target has been re-registered — the settled state most likely to change).
 
@@ -259,7 +262,7 @@ Options:
   --cloud-enum-keywords KW Keywords for cloud_enum brute force (comma-sep, auto-derived from domains)
 ```
 
-> **Flag scope notes:** `--rate-limit` is the target-facing HTTP request budget for httpx and Katana (divided across parallel domain workers; threads are capped to the per-process rate so low limits cannot burst). DNS resolution has a separate `--dns-rate-limit` budget because queries go to public resolvers, not to the target. Port scanning has its own `--port-scan-rate`/`NAABU_RATE` budget. CeWL, SubDomainizer and cloud_enum are opt-in (`--with-*`) because they cannot enforce an exact request rate.
+> **Flag scope notes:** `--rate-limit` is the target-facing HTTP request budget for httpx and Katana (divided across parallel domain workers; the rate limit paces every request; threads are not clipped to the rate, so a low rate with slow hosts still uses the full thread pool). DNS resolution has a separate `--dns-rate-limit` budget because queries go to public resolvers, not to the target. Port scanning has its own `--port-scan-rate`/`NAABU_RATE` budget. CeWL, SubDomainizer and cloud_enum are opt-in (`--with-*`) because they cannot enforce an exact request rate.
 >
 > **`--proxy` scope:** when set, the proxy is applied **only** to the passive OSINT sources (crt.name, GitHub pre-flight + github-subdomains, subfaster, waymore). Target DNS resolution, HTTPX, and the Nmap/naabu port scan deliberately stay **direct** so scanning sees real IPs. `curl` and `waymore` route cleanly over SOCKS or HTTP; statically-linked Go tools (subfaster, github-subdomains) honor `HTTP(S)_PROXY` only for an `http://` proxy, so prefer an HTTP proxy URL for full coverage. Note `localhost` inside the container is the container itself — use `host.docker.internal` for a proxy running on the Docker host.
 >
@@ -363,6 +366,7 @@ docker run --rm -it \
 | `DOH_PROXY_EXTRA_PORT` | `53` | A second, bare-IP UDP listener the proxy opens alongside its ephemeral port. cloud_enum's dnspython accepts bare IPs only and always dials UDP/53, so without this it leaves the DoH transport for the system resolver and sees a **different DNS view** from every other tool. Best-effort: 53 needs root (the container has it), and if the bind fails the proxy logs it and continues — consumers fall back to the old behaviour |
 | `DOH_FAIL_THRESHOLD` | `3` | Consecutive failures before an endpoint is demoted |
 | `DOH_COOLDOWN` | `60` | Seconds a demoted endpoint stays out of rotation |
+| `DOH_CACHE` / `DOH_CACHE_SIZE` / `DOH_CACHE_TTL` | `1` / `50000` / `45` | The proxy caches complete positive answers (NOERROR with records) for min(TTL, 45s), bounded to 50,000 entries; failures, empty answers and NXDOMAIN are never cached. Removes the duplicate lookups made seconds apart by the resolve pass, its status pass, httpx and the crawlers. `DOH_CACHE=0` disables it; stats show `cache_hits=` |
 | `DNSX_RETRY` | `2` | dnsx retry count for every resolution pass |
 | `DNSX_THREADS` | unset | Pins dnsx concurrency for BOTH transports, overriding the per-transport defaults below |
 | `DNSX_THREADS_DOH` | `128` | dnsx concurrency per invocation in `doh` mode |
@@ -388,7 +392,7 @@ three shared resources need to be sized against each other.
 | `--parallel-hosts` | `5` | Hosts crawled in parallel *within* each worker — so up to `3 × 5 = 15` concurrent crawls |
 | `--httpx-threads` | `150` (max `200`) | httpx threads **per process**. The real throughput bound: throughput ≈ threads ÷ mean latency, so 50 threads against a corpus full of dead hosts measured 4.34 targets/s while the rate limit sat unused |
 | `HTTPX_TIMEOUT_MAX` / `HTTPX_SECONDS_PER_TARGET` | `3600`s / `1` | Wall-clock ceiling for an httpx round, scaled per target, with a per-request-timeout floor (`ceil(targets/threads) × timeout × 3`) so a small round of dead hosts is not killed at the formula cap. httpx was the last stage with **no cap at all**: Phase 1 bounds it indirectly through the per-domain watchdog, but Phase 3's late probe runs with no watchdog above it, so an unbounded round there could hang the whole run. A killed round keeps what it flushed and is recorded as partial |
-| `--rate-limit` | `100`/s | **Aggregate** target-facing HTTP budget for httpx and Katana (open default), divided across workers actually started. httpx threads are capped to the per-process rate at low limits. DNS uses `--dns-rate-limit` (120/s default). Pass `--rate-limit 5` for programs that cap automated tools at 5 req/s |
+| `--rate-limit` | `100`/s | **Aggregate** target-facing HTTP budget for httpx and Katana (open default), divided across workers actually started. httpx threads stay at the transport's pool size regardless of the rate (the rate limit paces requests; clipping threads to a low rate made slow hosts the throughput ceiling). DNS uses `--dns-rate-limit` (120/s default). Pass `--rate-limit 5` for programs that cap automated tools at 5 req/s |
 | `--cewl-max-hosts` / `--crawl-max-hosts` | `300` / `300` | How many live hosts the wordlist and crawl stages may touch per domain. Uncapped they are linear in the live-host count and outlast the domain budget. **Which** hosts they touch now matters as much as how many: the input is ranked before it is capped (see `crawl ranking` below), because a plain `head -n` over an alphabetically sorted live list spent a 300-host budget on `adm.*`/`adminauth.*` — 208 canonical-redirect stubs against 11 real pages |
 | `CRAWL_STAGE_TIMEOUT` | `1800`s | Wall-clock cap per crawl stage, independent of `--domain-timeout`. Raised from 1,200s: at that value a 28,993-hostname run was cut off with SubDomainizer only 63 hosts into its 300, and SubDomainizer was the best hostname source of the run (443 net-new names in those 63, ~22/min versus ~14/min for `github-subdomains`) |
 | `NAABU_TIMEOUT_MAX` / `NAABU_TOTAL_TIMEOUT_MAX` | `1200`s / `4×` that | Per-chunk and whole-sweep ceilings. naabu's cost is linear in the candidate count, so Phase 3 sweeps the candidate list **in chunks** sized to fit the per-run cap rather than truncating one big run: 6,501 candidates need ~6,800s at the defaults, against a 4,800s sweep budget — so a target that size sweeps in chunks and records the remainder rather than silently truncating |
@@ -459,7 +463,7 @@ Some tools can stall on misbehaving hosts. Each one has a configurable wall-cloc
 | `DNSGEN_TIMEOUT` | `120` | dnsgen permutation generation |
 | `DNSGEN_MAX_INPUT` | `200` | Max subdomains fed to dnsgen (resolved hosts prioritized; 0 disables the cap). Permutation runs for every domain by default; volume is bounded by this cap and the output byte cap |
 | `DNSGEN_SKIP_THRESHOLD` | `0` | Skip dnsgen when a domain has more discovered subs than this (0 = never skip; use `--skip-permutation` to disable outright) |
-| `DNSGEN_MAX_OUTPUT_BYTES` | `524288` | Hard cap on dnsgen permutation output size (512KB). This, not `DNSGEN_MAX_INPUT`, is what bounds a small domain: the explosion is per input (52 inputs produced 40,362 candidates in 1.2MB), so truncating the seed list cannot limit it. The previous 25MB ceiling never bound anything |
+| `DNSGEN_MAX_OUTPUT_BYTES` | `524288` | Cap on the permutations that get resolved (512KB); dnsgen may generate 4x this, the most plausible are kept (ranked by label overlap with the seeds) and the rest counted as dropped. dnsgen's own output order is arbitrary, so the cap never covered an arbitrary slice. This, not `DNSGEN_MAX_INPUT`, is what bounds a small domain: the explosion is per input (52 inputs produced 40,362 candidates in 1.2MB), so truncating the seed list cannot limit it. The previous 25MB ceiling never bound anything |
 
 | `NAABU_TIMEOUT` | `0` (derived) | Naabu fast port scan, per chunk. `0` derives the cap from the chunk's host count (`NAABU_TIMEOUT_BASE + hosts × NAABU_SECONDS_PER_HOST`, max `NAABU_TIMEOUT_MAX`); any positive value pins it |
 | `NAABU_TIMEOUT_BASE` | `300` | Fixed part of the derived naabu cap |
