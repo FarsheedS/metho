@@ -1052,6 +1052,15 @@ PARALLEL_HOSTS="${PARALLEL_HOSTS:-5}"
 # merge_per_domain_dns combines them into the global TSV. I/O-bound workloads
 # (DNS, HTTP) tolerate higher concurrency than CPU-bound ones.
 PARALLEL_DOMAINS="${PARALLEL_DOMAINS:-3}"
+# Phase 1 has two halves. Passive (Stage 1-2: subfaster, crt.name, GitHub, AXFR,
+# Waymore) is third-party APIs and archives that tolerate many domains at once.
+# Active (Stage 3-7: DNS resolution and HTTP probing of the target, brute force,
+# dnsgen, crawling) is what the target and the network actually feel. Each pool
+# size defaults to --parallel-domains (the old behaviour); set them apart, e.g.
+# --passive-parallel-domains 3 --active-parallel-domains 1, to run passive work
+# in parallel while every domain's active work stays serial.
+PASSIVE_PARALLEL_DOMAINS="${PASSIVE_PARALLEL_DOMAINS:-}"
+ACTIVE_PARALLEL_DOMAINS="${ACTIVE_PARALLEL_DOMAINS:-}"
 # DoH proxy worker pool default: sized to the in-flight dnsx demand
 # (parallel-domains × dnsx threads, +50% headroom) instead of a fixed 128 that
 # starved 3-domain runs. --doh-proxy-threads or the env var wins if set.
@@ -1305,6 +1314,8 @@ parse_args() {
             --threads)        _require_int "$1" "$2"; THREADS="$2"; shift 2 ;;
             --parallel-hosts) _require_int "$1" "$2"; PARALLEL_HOSTS="$2"; shift 2 ;;
             --parallel-domains) _require_int "$1" "$2"; PARALLEL_DOMAINS="$2"; shift 2 ;;
+            --passive-parallel-domains) _require_int "$1" "$2"; PASSIVE_PARALLEL_DOMAINS="$2"; shift 2 ;;
+            --active-parallel-domains) _require_int "$1" "$2"; ACTIVE_PARALLEL_DOMAINS="$2"; shift 2 ;;
             --doh-proxy-threads) _require_int "$1" "$2"; DOH_PROXY_THREADS="$2"; shift 2 ;;
             --domain-timeout) _require_int "$1" "$2"; DOMAIN_TIMEOUT="$2"; shift 2 ;;
             --rate-limit)     _require_int "$1" "$2"; RATE_LIMIT="$2"; shift 2 ;;
@@ -1365,6 +1376,11 @@ parse_args() {
                 echo "                            DNSX_THREADS_DOH/_UDP; dnsx rate is --dns-rate-limit"
                 echo "  --parallel-hosts N         Hosts crawled in parallel per tool (default: 5)"
                 echo "  --parallel-domains N       Root domains processed in parallel in Phase 1 (default: 1)."
+                echo "  --passive-parallel-domains N  Domains whose PASSIVE phase (subfaster, crt.name, GitHub,"
+                echo "                            AXFR, Waymore) may run at once (default: --parallel-domains)."
+                echo "  --active-parallel-domains N   Domains whose ACTIVE phase (DNS resolution + httpx, brute"
+                echo "                            force, dnsgen, crawl, rounds) may run at once (default:"
+                echo "                            --parallel-domains; 1 keeps all active stages serial)."
                 echo "                            The HTTP budget is divided across workers; keep 1 for low rates"
                 echo "  --doh-proxy-threads N      Concurrent DoH requests the local proxy may have in"
                 echo "                            flight (default: 128). Size it to at least"

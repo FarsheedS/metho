@@ -82,16 +82,16 @@ run_phase1() {
     # complete, merge_per_domain_dns combines them into the global TSV that
     # Phase 2 and Phase 3 consume.
     _process_domain_wrapper() {
-        local _d="$1" _cap="${DOMAIN_TIMEOUT:-7200}"
+        local _d="$1" _phase="${2:-all}" _cap="${DOMAIN_TIMEOUT:-7200}"
         if [[ "$_cap" -le 0 ]]; then
-            process_domain "$_d" "$pdir"
+            process_domain "$_d" "$pdir" "$_phase"
             return 0
         fi
         # Run the domain as a background job in THIS shell so it keeps every
         # sourced function (`timeout` cannot wrap a shell function), guarded by
         # a watchdog that TERMs then KILLs it if it outlives the cap. One stuck
         # domain can no longer gate the whole pool; partial results are kept.
-        process_domain "$_d" "$pdir" &
+        process_domain "$_d" "$pdir" "$_phase" &
         local _worker=$!
         ( sleep "$_cap"; kill -TERM "$_worker" 2>/dev/null; sleep 10; kill -KILL "$_worker" 2>/dev/null ) &
         local _watch=$!
@@ -122,18 +122,79 @@ run_phase1() {
     local _workers="${PARALLEL_DOMAINS:-3}"
     local _budget="${RATE_LIMIT:-5}"
     local _dns_budget="${DNSX_RATE_LIMIT:-120}"
-    (( _workers > domain_count )) && _workers=$domain_count
-    (( _workers > _budget )) && _workers=$_budget
-    (( _workers > _dns_budget )) && _workers=$_dns_budget
-    (( _workers < 1 )) && _workers=1
-    METHO_HTTPX_RATE=$(( _budget / _workers ))
-    METHO_DNSX_RATE=$(( _dns_budget / _workers ))
+    # Passive (Stages 1-2) and active (Stages 3-7) pools. Each defaults to
+    # --parallel-domains (the old behaviour: N full domain workers).
+    local _p_workers="${PASSIVE_PARALLEL_DOMAINS:-$_workers}"
+    local _a_workers="${ACTIVE_PARALLEL_DOMAINS:-$_workers}"
+    (( _p_workers > domain_count )) && _p_workers=$domain_count
+    (( _a_workers > domain_count )) && _a_workers=$domain_count
+    (( _a_workers > _budget )) && _a_workers=$_budget
+    (( _a_workers > _dns_budget )) && _a_workers=$_dns_budget
+    (( _p_workers < 1 )) && _p_workers=1
+    (( _a_workers < 1 )) && _a_workers=1
+    # The target-facing and DNS budgets are shared among the ACTIVE workers:
+    # passive sources are third-party APIs that carry their own caps.
+    METHO_HTTPX_RATE=$(( _budget / _a_workers ))
+    METHO_DNSX_RATE=$(( _dns_budget / _a_workers ))
     (( METHO_HTTPX_RATE < 1 )) && METHO_HTTPX_RATE=1
     (( METHO_DNSX_RATE < 1 )) && METHO_DNSX_RATE=1
     export METHO_HTTPX_RATE METHO_DNSX_RATE
 
-    log_info "Processing ${domain_count} domains with ${_workers} parallel workers (per-worker target HTTP budget: ${METHO_HTTPX_RATE}/s, aggregate ${_budget}/s; per-worker dnsx: ${METHO_DNSX_RATE}/s, aggregate ${_dns_budget}/s)..."
-    bounded_parallel "$_workers" "$root_domains_file" _process_domain_wrapper
+    if [[ "$_p_workers" == "$_workers" && "$_a_workers" == "$_workers" ]]; then
+        # Default: N full domain workers, each domain end to end.
+        log_info "Processing ${domain_count} domains with ${_workers} parallel workers (per-worker target HTTP budget: ${METHO_HTTPX_RATE}/s, aggregate ${_budget}/s; per-worker dnsx: ${METHO_DNSX_RATE}/s, aggregate ${_dns_budget}/s)..."
+        bounded_parallel "$_workers" "$root_domains_file" _process_domain_wrapper
+    else
+        # Split pipeline: passive phases run in a pool of _p_workers across
+        # domains; every finished passive phase enqueues its domain for the
+        # _a_workers active workers (1 = all active stages of all domains run
+        # one domain at a time, in root-list order).
+        log_info "Split pipeline: ${_p_workers} passive worker(s) (third-party sources, any number of domains) + ${_a_workers} active worker(s) per domain (target-facing: resolution, httpx, brute force, dnsgen, crawl) — per-worker target HTTP budget: ${METHO_HTTPX_RATE}/s, aggregate ${_budget}/s; per-worker dnsx: ${METHO_DNSX_RATE}/s, aggregate ${_dns_budget}/s"
+        local _qdir="${pdir}/.active_queue" _qdone="${pdir}/.passive_done"
+        rm -rf "$_qdir"; mkdir -p "$_qdir"; rm -f "$_qdone"
+
+        _active_worker_loop() {
+            # This loop lives in its own background subshell for the whole run;
+            # errexit is off inside it so one odd command cannot end the worker
+            # (the per-domain work has its own watchdog and error handling).
+            set +e
+            local _slot="$1" _item _dom _work
+            while true; do
+                _item=$(ls "$_qdir" 2>/dev/null | grep -v '^\.' | head -1)
+                if [[ -n "$_item" ]]; then
+                    _work="${_qdir}/.work.${_slot}.${_item}"
+                    if mv "${_qdir}/${_item}" "$_work" 2>/dev/null; then
+                        _dom="${_item#*.}"
+                        rm -f "$_work"
+                        _process_domain_wrapper "$_dom" active || true
+                    fi
+                    continue
+                fi
+                [[ -f "$_qdone" ]] && break
+                sleep 2
+            done
+        }
+        _passive_worker() {
+            local _d="$1" _idx
+            _process_domain_wrapper "$_d" passive
+            # Queue by line number in the domain file so the active pool keeps
+            # the operator's order (contract roots first, as listed).
+            _idx=$(grep -nxF -- "$_d" "$root_domains_file" 2>/dev/null | head -1 | cut -d: -f1)
+            _idx=$(printf '%06d' "${_idx:-999999}")
+            : > "${_qdir}/${_idx}.${_d}"
+        }
+
+        local -a _active_pids=()
+        local _slot
+        for (( _slot = 1; _slot <= _a_workers; _slot++ )); do
+            _active_worker_loop "$_slot" &
+            _active_pids+=("$!")
+        done
+        bounded_parallel "$_p_workers" "$root_domains_file" _passive_worker
+        : > "$_qdone"
+        for _pid in "${_active_pids[@]}"; do wait "$_pid" 2>/dev/null || true; done
+        rm -rf "$_qdir" "$_qdone"
+    fi
 
     # Surface incompleteness here, while the operator is still watching, rather
     # than leaving it as one buried [!] line. Everything downstream (Phase 2,
@@ -161,111 +222,9 @@ run_phase1() {
     merge_per_domain_dns
 }
 
-# ── CeWL helpers (Stage 4) ─────────────────────────────────────────────────
-# CeWL keeps the spider frontier and every collected word in RAM (it prints
-# words only after the crawl finishes). On large doc/library sites a `-d 2`
-# crawl can grow past the container's memory and get SIGKILLed by the kernel
-# OOM killer — we watched this happen mid-run ("Killed" after ~2.5 min on a
-# big docs host, far below the 600s timeout). CeWL itself has NO page-limit
-# or memory flag (per the digininja/CeWL README the only crawl-size levers
-# are -d, staying on-site, --exclude and --allowed), so we bound it from the
-# outside:
-#
-#   * `ulimit -v` caps the cewl process's address space at CEWL_MEM_LIMIT_MB.
-#     When Ruby hits it, cewl exits non-zero (NoMemoryError) instead of the
-#     kernel OOM-killing it — and potentially destabilizing the Docker VM.
-#   * On ANY failure (memory cap, timeout, crash) we retry the same host at
-#     depth 1 — breadth across all live hosts matters more for wordlist
-#     diversity than depth on one host, so we degrade gracefully instead of
-#     losing the host's words entirely. CeWL only prints its wordlist after
-#     the crawl completes, so a killed crawl appends nothing — no partial
-#     junk reaches the wordlist.
-#   * `< /dev/null` detaches cewl's stdin from the enclosing `while read`
-#     loop (defence against the stdin-consumption bug class that
-#     katana exhibited).
-run_cewl() {
-    local url="$1" depth="$2"
-    (
-        ulimit -v "$(( ${CEWL_MEM_LIMIT_MB:-1024} * 1024 ))" 2>/dev/null || true
-        exec timeout "${CEWL_TIMEOUT:-600}" cewl "$url" \
-            -d "$depth" -m 5 --with-numbers < /dev/null 2>/dev/null
-    )
-}
-
-# CeWL output format (per digininja/CeWL cewl.rb): without -c/--count it
-# prints one bare word per line. We deliberately do NOT pass -c — the count
-# column is noise for ShuffleDNS brute force. `--with-numbers` keeps
-# alphanumeric tokens like `iso9001`/`s3` that the source would otherwise
-# strip. The awk chain re-filters defensively: CeWL writes connection
-# errors to STDOUT (not STDERR) when not in -v mode, and the second awk
-# drops anything that isn't a clean 3–20 char token containing at least one
-# letter. (The letter floor used to be >= 2, which silently dropped
-# valuable labels like mx1, db2, s3x — pure-digit strings are still
-# dropped; leading-digit tokens are removed later by the post-filter.)
-cewl_filter() {
-    awk 'length >= 3 && length <= 20' | \
-    awk '{ orig=$0; if (match($0, /^[a-zA-Z0-9_-]{3,20}$/) && gsub(/[a-zA-Z]/, "&") >= 1) print orig }' | \
-    tr '[:upper:]' '[:lower:]'
-}
-
-process_domain() {
+# Stage 1 passive source: subfaster (runs concurrently with the others; writes its own files)
+_stage1_subfaster() {
     local domain="$1"
-    local pdir="$2"
-    local ddir="${pdir}/${domain}"
-    mkdir -p "$ddir"
-
-    # Set when Stage 3 shows DNS is broken (fake-IP VPN / dead resolvers):
-    # nothing resolves and every host is bogon/timeout. Gates the brute-force
-    # and dnsgen stages, which would otherwise grind for many minutes on names
-    # that cannot resolve.
-    local _dns_dead=0
-
-    log_info "────────────────────────────────────────────"
-    log_info "Processing domain: $domain"
-    log_info "────────────────────────────────────────────"
-
-    cd "$ddir" || return 1
-
-    # Per-domain canonical DNS dataset. Each parallel domain gets its own
-    # canonical_dns.tsv and httpx_metadata.tsv in its per-domain directory.
-    # After all domains complete, merge_per_domain_dns combines them into
-    # the global TSV. These exports are scoped to this subshell (via
-    # bounded_parallel), so the parent shell retains the global defaults
-    # for Phase 2/3.
-    export CANONICAL_DNS_TSV="${ddir}/canonical_dns.tsv"
-    export HTTPX_META_TSV="${ddir}/httpx_metadata.tsv"
-    # Per-domain probe ledger: every hostname this worker hands to httpx,
-    # responders and silent hosts alike. merge_per_domain_dns folds these into
-    # the global ledger Phase 3's late pass diffs against.
-    #
-    # Reset here, like the TSV below: both grow by appending/merging, so a
-    # per-domain file left by an earlier run in a reused output directory would
-    # carry its hosts into this run — and Phase 3 would then skip hosts that
-    # were never probed. The TSV has always been reset at this point; these two
-    # were not.
-    export METHO_HTTPX_LEDGER="${ddir}/httpx_probed.txt"
-    rm -f "$METHO_HTTPX_LEDGER" "$HTTPX_META_TSV"
-    # Clear per-domain stage artifacts so --no-crawl / --no-bruteforce / missing
-    # sources never ingest a previous run's files from a reused output dir.
-    rm -rf katana subdomainizer waymore_output
-    rm -f subfaster_results.txt crtname_results.txt crtname_raw.json \
-          github_subdomains.txt axfr_results.txt axfr_subdomains.txt \
-          waymore_urls.txt waymore_all_domains.txt waymore_subdomains.txt \
-          shuffledns_results.txt dnsgen_results.txt dnsgen_results.json \
-          subdomainizer_subdomains.txt all_subdomains_round1.txt \
-          all_subdomains_round2.txt all_subdomains_final.txt \
-          live_subdomains_round1.txt live_subdomains_round2.txt live_subdomains_final.txt
-    init_canonical_dns
-
-    # Seed this domain's root into the per-domain canonical dataset so the
-    # apex is not missed (previously done globally in run_phase1 for all
-    # roots at once; now per-domain since each has its own TSV).
-    printf '%s\n' "$domain" > .root_seed.txt
-    canonical_dns_add_sources "root" .root_seed.txt "$domain"
-
-    # ── Stage 1: Passive Subdomain Enumeration ──────────────────────────────
-    log_info "Stage 1: Passive subdomain enumeration"
-
     # Subfaster (replaces Subfinder)
     if command -v subfaster &>/dev/null; then
         log_info "Running Subfaster..."
@@ -284,10 +243,18 @@ process_domain() {
     else
         log_warn "Subfaster not found, skipping passive subdomain enumeration"
     fi
+}
 
+# Stage 1 passive source: crtname (runs concurrently with the others; writes its own files)
+_stage1_crtname() {
+    local domain="$1"
     # crt.name — Certificate Transparency
     crtname_query "$domain" crtname_results.txt crtname_raw.json
+}
 
+# Stage 1 passive source: github (runs concurrently with the others; writes its own files)
+_stage1_github() {
+    local domain="$1"
     # GitHub-subdomains — search GitHub code for subdomain references.
     # Unique source: developers commit config files, internal URLs, and
     # hostname references that no DNS/CT/archive source indexes.
@@ -341,7 +308,11 @@ process_domain() {
     else
         log_warn "github-subdomains not found, skipping GitHub subdomain discovery"
     fi
+}
 
+# Stage 1 passive source: axfr (runs concurrently with the others; writes its own files)
+_stage1_axfr() {
+    local domain="$1"
     # DNS zone transfer (AXFR) — rarely permitted on modern targets, but
     # near-zero cost to attempt and a complete zone dump when it works.
     log_info "Attempting DNS zone transfer (AXFR)..."
@@ -367,6 +338,133 @@ process_domain() {
     else
         log_info "AXFR: zone transfer not permitted (expected for most targets)"
     fi
+}
+
+# ── CeWL helpers (Stage 4) ─────────────────────────────────────────────────
+# CeWL keeps the spider frontier and every collected word in RAM (it prints
+# words only after the crawl finishes). On large doc/library sites a `-d 2`
+# crawl can grow past the container's memory and get SIGKILLed by the kernel
+# OOM killer — we watched this happen mid-run ("Killed" after ~2.5 min on a
+# big docs host, far below the 600s timeout). CeWL itself has NO page-limit
+# or memory flag (per the digininja/CeWL README the only crawl-size levers
+# are -d, staying on-site, --exclude and --allowed), so we bound it from the
+# outside:
+#
+#   * `ulimit -v` caps the cewl process's address space at CEWL_MEM_LIMIT_MB.
+#     When Ruby hits it, cewl exits non-zero (NoMemoryError) instead of the
+#     kernel OOM-killing it — and potentially destabilizing the Docker VM.
+#   * On ANY failure (memory cap, timeout, crash) we retry the same host at
+#     depth 1 — breadth across all live hosts matters more for wordlist
+#     diversity than depth on one host, so we degrade gracefully instead of
+#     losing the host's words entirely. CeWL only prints its wordlist after
+#     the crawl completes, so a killed crawl appends nothing — no partial
+#     junk reaches the wordlist.
+#   * `< /dev/null` detaches cewl's stdin from the enclosing `while read`
+#     loop (defence against the stdin-consumption bug class that
+#     katana exhibited).
+run_cewl() {
+    local url="$1" depth="$2"
+    (
+        ulimit -v "$(( ${CEWL_MEM_LIMIT_MB:-1024} * 1024 ))" 2>/dev/null || true
+        exec timeout "${CEWL_TIMEOUT:-600}" cewl "$url" \
+            -d "$depth" -m 5 --with-numbers < /dev/null 2>/dev/null
+    )
+}
+
+# CeWL output format (per digininja/CeWL cewl.rb): without -c/--count it
+# prints one bare word per line. We deliberately do NOT pass -c — the count
+# column is noise for ShuffleDNS brute force. `--with-numbers` keeps
+# alphanumeric tokens like `iso9001`/`s3` that the source would otherwise
+# strip. The awk chain re-filters defensively: CeWL writes connection
+# errors to STDOUT (not STDERR) when not in -v mode, and the second awk
+# drops anything that isn't a clean 3–20 char token containing at least one
+# letter. (The letter floor used to be >= 2, which silently dropped
+# valuable labels like mx1, db2, s3x — pure-digit strings are still
+# dropped; leading-digit tokens are removed later by the post-filter.)
+cewl_filter() {
+    awk 'length >= 3 && length <= 20' | \
+    awk '{ orig=$0; if (match($0, /^[a-zA-Z0-9_-]{3,20}$/) && gsub(/[a-zA-Z]/, "&") >= 1) print orig }' | \
+    tr '[:upper:]' '[:lower:]'
+}
+
+# process_domain <domain> <pdir> [all|passive|active]
+#   all     the whole per-domain pipeline (default; unchanged behaviour)
+#   passive Stages 1-2 only (passive enumeration + historical recon)
+#   active  Stages 3-7 only, on what the passive phase already wrote
+process_domain() {
+    local domain="$1"
+    local pdir="$2"
+    local phase="${3:-all}"
+    local ddir="${pdir}/${domain}"
+    mkdir -p "$ddir"
+
+    # Set when Stage 3 shows DNS is broken (fake-IP VPN / dead resolvers):
+    # nothing resolves and every host is bogon/timeout. Gates the brute-force
+    # and dnsgen stages, which would otherwise grind for many minutes on names
+    # that cannot resolve.
+    local _dns_dead=0
+
+    log_info "────────────────────────────────────────────"
+    log_info "Processing domain: $domain"
+    log_info "────────────────────────────────────────────"
+
+    cd "$ddir" || return 1
+
+    # Per-domain canonical DNS dataset. Each parallel domain gets its own
+    # canonical_dns.tsv and httpx_metadata.tsv in its per-domain directory.
+    # After all domains complete, merge_per_domain_dns combines them into
+    # the global TSV. These exports are scoped to this subshell (via
+    # bounded_parallel), so the parent shell retains the global defaults
+    # for Phase 2/3.
+    export CANONICAL_DNS_TSV="${ddir}/canonical_dns.tsv"
+    export HTTPX_META_TSV="${ddir}/httpx_metadata.tsv"
+    # Per-domain probe ledger: every hostname this worker hands to httpx,
+    # responders and silent hosts alike. merge_per_domain_dns folds these into
+    # the global ledger Phase 3's late pass diffs against.
+    #
+    # Reset here, like the TSV below: both grow by appending/merging, so a
+    # per-domain file left by an earlier run in a reused output directory would
+    # carry its hosts into this run — and Phase 3 would then skip hosts that
+    # were never probed. The TSV has always been reset at this point; these two
+    # were not.
+    export METHO_HTTPX_LEDGER="${ddir}/httpx_probed.txt"
+    rm -f "$METHO_HTTPX_LEDGER" "$HTTPX_META_TSV"
+    if [[ "$phase" != "active" ]]; then
+        # Clear per-domain stage artifacts so --no-crawl / --no-bruteforce / missing
+        # sources never ingest a previous run's files from a reused output dir.
+        # Skipped in the active phase of a split run: it consumes what the
+        # passive phase just wrote.
+        rm -rf katana subdomainizer waymore_output
+        rm -f subfaster_results.txt crtname_results.txt crtname_raw.json \
+              github_subdomains.txt axfr_results.txt axfr_subdomains.txt \
+              waymore_urls.txt waymore_all_domains.txt waymore_subdomains.txt \
+              shuffledns_results.txt dnsgen_results.txt dnsgen_results.json \
+              subdomainizer_subdomains.txt all_subdomains_round1.txt \
+              all_subdomains_round2.txt all_subdomains_final.txt \
+              live_subdomains_round1.txt live_subdomains_round2.txt live_subdomains_final.txt
+        init_canonical_dns
+
+        # Seed this domain's root into the per-domain canonical dataset so the
+        # apex is not missed (previously done globally in run_phase1 for all
+        # roots at once; now per-domain since each has its own TSV).
+        printf '%s\n' "$domain" > .root_seed.txt
+        canonical_dns_add_sources "root" .root_seed.txt "$domain"
+    fi
+
+    # Stages 1-2 (passive) are skipped for the active phase of a split run.
+    if [[ "$phase" != "active" ]]; then
+
+    # ── Stage 1: Passive Subdomain Enumeration ──────────────────────────────
+    # The four passive sources are independent third-party lookups and write
+    # different files: run them concurrently inside the domain worker. The
+    # results are merged into the canonical dataset sequentially below.
+    local -a _s1_pids=()
+    _stage1_subfaster "$domain" & _s1_pids+=("$!")
+    _stage1_crtname "$domain"   & _s1_pids+=("$!")
+    _stage1_github "$domain"    & _s1_pids+=("$!")
+    _stage1_axfr "$domain"      & _s1_pids+=("$!")
+    local _s1_p
+    for _s1_p in "${_s1_pids[@]}"; do wait "$_s1_p" 2>/dev/null || true; done
 
     # Add all Stage 1 discoveries to the canonical DNS dataset
     [[ -s subfaster_results.txt ]] && canonical_dns_add_sources "subfaster" "subfaster_results.txt" "$domain"
@@ -424,6 +522,13 @@ process_domain() {
     else
         log_warn "Waymore not found, skipping historical reconnaissance"
     fi
+
+    if [[ "$phase" == "passive" ]]; then
+        # Split pipeline: the active pool takes this domain from here.
+        cd "$pdir" || return 0
+        return 0
+    fi
+    fi  # end of the passive-only block (Stages 1-2)
 
     # ── Stage 3: Consolidate + DNSx Canonical Resolution + HTTPx Round 1 ────
     log_info "Stage 3: Consolidating passive results + DNSx resolution + HTTPx Round 1"

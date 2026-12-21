@@ -102,6 +102,42 @@ salv_out=$(awk -v d="mcdonalds.it" '
 t "brute salvage keeps in-domain hostnames only, drops warnings and other domains" "sub.mcdonalds.it web.mcdonalds.it wifi.mcdonalds.it " "$salv_out"
 rm -rf "$SALV"
 
+# ── Phase 1 split pipeline: passive phases in parallel across domains, active serial ──
+# process_domain is stubbed (it records phase start/end); the real run_phase1
+# scheduling, queue and worker pools are what is under test.
+SPT="$(mktemp -d)"
+split_run() {  # $1 = label, rest = KEY=VALUE assignments for this run
+    local label="$1"; shift
+    rm -rf "$SPT/out"; mkdir -p "$SPT/out/phase1"; : > "$SPT/events.log"
+    printf 'a.test\nb.test\nc.test\nd.test\n' > "$SPT/domains.txt"
+    (
+        export OUTPUT_DIR="$SPT/out" "$@"
+        process_domain() {
+            local d="$1" pdir="$2" phase="${3:-all}"
+            mkdir -p "$pdir/$d"
+            echo "start $phase $d" >> "$SPT/events.log"
+            sleep 0.2
+            echo "end $phase $d" >> "$SPT/events.log"
+        }
+        PARALLEL_DOMAINS=1 DOMAIN_TIMEOUT=0 run_phase1 "$SPT/domains.txt" > "$SPT/run.log" 2>&1
+    )
+}
+split_run split PASSIVE_PARALLEL_DOMAINS=3 ACTIVE_PARALLEL_DOMAINS=1
+t "split pipeline: every domain ran passive once" "4" "$(grep -c '^start passive ' "$SPT/events.log")"
+t "split pipeline: every domain ran active once" "4" "$(grep -c '^start active ' "$SPT/events.log")"
+t "split pipeline: passive phases overlap (3 at once)" "3" \
+  "$(awk '{c += ($1=="start"?1:-1); if (c > m) m=c} END {print m+0}' <(grep ' passive ' "$SPT/events.log"))"
+t "split pipeline: active phases never overlap (serial)" "1" \
+  "$(awk '{c += ($1=="start"?1:-1); if (c > m) m=c} END {print m+0}' <(grep ' active ' "$SPT/events.log"))"
+t "split pipeline: active domains keep the root-list order" "a.test b.test c.test d.test " \
+  "$(grep '^start active ' "$SPT/events.log" | awk '{print $3}' | tr '\n' ' ')"
+t "split pipeline: no active phase starts before its passive phase ended" "1" \
+  "$(awk '$1=="start" && $2=="active" && !done[$3] {bad=1} $1=="end" && $2=="passive" {done[$3]=1} $1=="end" && $2=="active" {} END {print bad?0:1}' "$SPT/events.log")"
+split_run default
+t "default (no split flags): one pool runs each domain end to end" "4" "$(grep -c '^start all ' "$SPT/events.log")"
+t "default: no split log line" "0" "$(grep -c 'Split pipeline' "$SPT/run.log" || true)"
+rm -rf "$SPT"
+
 # ── normalize_hostname ──
 t "normalize wildcard+case+dot" "foo.com" "$(normalize_hostname '*.Foo.com.')"
 t "normalize empty" "" "$(normalize_hostname '')"
