@@ -666,12 +666,53 @@ canonical_dns_resolve_pending() {
         ' "$dnsx_json" > "$dnsx_map" 2>/dev/null || : > "$dnsx_map"
         # Addresses the resolve pass lost (e.g. its query timed out — or the
         # whole primary pass produced nothing) but the status pass received on
-        # the same name. Only for hosts the resolve pass has NO record for: the
-        # status pass is A-only, so appending it over an A+AAAA+CNAME row would
-        # erase those columns.
+        # the same name. The status pass is A-only, so it may only fill in
+        # hosts that have NO address yet:
+        #   * a host with no record fields at all gets the A and becomes
+        #     resolved;
+        #   * a `cname_only` row (CNAME, no address) keeps its CNAME column and
+        #     gets the A merged in, becoming resolved — previously the CNAME
+        #     field excluded it from the merge, leaving a host the status pass
+        #     had just resolved stuck as cname_only and out of the probe set;
+        #   * a host that already has an A/AAAA row is never touched, so the
+        #     A-only status pass cannot erase its AAAA/CNAME columns.
+        # Hosts present only in the status pass get a fresh resolved row.
         if [[ -s "$status_records" ]]; then
-            awk -F'\t' 'FILENAME == ARGV[1] { if ($2 != "" || $3 != "" || $4 != "") have[$1] = 1; next }
-                        !($1 in have)' "$dnsx_map" "$status_records" >> "$dnsx_map"
+            local _addr_hosts="${tsv}.addr_hosts"
+            # A host with an existing address must never be touched; if this
+            # scan fails, an empty map still leaves rows with A/AAAA intact
+            # because the merge below only fills rows that have no address.
+            awk -F'\t' '$2 != "" || $3 != "" { print tolower($1) }' "$dnsx_map" 2>/dev/null \
+                | sort -u > "$_addr_hosts" || : > "$_addr_hosts"
+            if awk -F'\t' -v OFS='\t' '
+                FILENAME == ARGV[1] {
+                    if ($1 != "" && $2 != "") stA[tolower($1)] = $2
+                    next
+                }
+                FILENAME == ARGV[2] {
+                    if ($0 != "") addr[tolower($0)] = 1
+                    next
+                }
+                {
+                    h = tolower($1)
+                    seen[h] = 1
+                    if (!(h in addr) && (h in stA) && $2 == "" && $3 == "" && !(h in merged)) {
+                        $2 = stA[h]
+                        $5 = "resolved"
+                        merged[h] = 1
+                    }
+                    print
+                }
+                END {
+                    for (h in stA)
+                        if (!(h in seen)) print h, stA[h], "", "", "resolved"
+                }
+            ' "$status_records" "$_addr_hosts" "$dnsx_map" > "${dnsx_map}.new" 2>/dev/null; then
+                mv "${dnsx_map}.new" "$dnsx_map"
+            else
+                log_warn "Canonical DNS: status-pass merge failed — status-pass addresses were not merged"
+            fi
+            rm -f "${dnsx_map}.new" "$_addr_hosts"
         fi
         rm -f "$status_records"
 

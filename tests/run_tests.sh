@@ -70,7 +70,7 @@ t "apex fallback lowercases its input" "example.co.uk" "$(_METHO_APEX_USE_PSL=0 
 t "apex fallback agrees with the PSL on co.kr" "mcdonalds.co.kr" "$(_METHO_APEX_USE_PSL=0 registrable_apex www.mcdonalds.co.kr)"
 t "apex fallback: unknown suffix falls back to the last two labels" "example.zz" "$(_METHO_APEX_USE_PSL=0 registrable_apex www.example.zz)"
 
-# Query-type multiplier: dnsgen resolution asks A + CNAME (3 with wildcard probes).
+# Query-type multiplier: dnsgen resolution asks A + AAAA + CNAME (4 with wildcard probes).
 t "scaled cap: single query type" "600" "$(DNSX_TIMEOUT=0 _dnsx_scaled_cap 3000 1)"
 t "scaled cap: query-type multiplier applies" "1800" "$(DNSX_TIMEOUT=0 _dnsx_scaled_cap 3000 3)"
 # The resolve pass sizes its window for 4 queries per name (A+AAAA+CNAME + the
@@ -1686,6 +1686,415 @@ t "final/ excludes a stale phase1 root from discovered URLs" "0" \
     "$(_count_in "${_cs_dir}/final/final_discovered_urls.txt" 'stale[.]example')"
 t "final/ excludes a stale phase1 root from JS assets" "0" \
     "$(_count_in "${_cs_dir}/final/final_javascript_assets.txt" 'stale[.]example')"
+
+
+# ── status-pass A merges into a cname_only row without erasing the CNAME ──────
+# A host whose resolve pass returned only a CNAME while the A-only status pass
+# got an address used to stay cname_only and never enter the probe set.
+_CM="$(mktemp -d)"
+_CM_OUT_SAVE="$OUTPUT_DIR"; _CM_TSV_SAVE="${CANONICAL_DNS_TSV:-}"; _CM_META_SAVE="${HTTPX_META_TSV:-}"
+OUTPUT_DIR="$_CM"; CANONICAL_DNS_TSV="$_CM/canonical_dns.tsv"; HTTPX_META_TSV="$_CM/httpx_metadata.tsv"
+init_canonical_dns
+printf 'cnamestat.example.com\n' > "$_CM/in.txt"
+canonical_dns_add_sources "test" "$_CM/in.txt" "example.com" > /dev/null
+FAKE_DNSX_A="" FAKE_DNSX_ADDR="" \
+FAKE_DNSX_CNAME="cnamestat.example.com=old.example.net" \
+FAKE_DNSX_A_ONLY_STATUS="cnamestat.example.com" \
+FAKE_DNSX_NX="" FAKE_DNSX_NOANSWER="" FAKE_DNSX_SERVFAIL="" FAKE_DNSX_REFUSED="" \
+FAKE_DNSX_FAIL=0 FAKE_DNSX_STATUS_FAIL=0 \
+    canonical_dns_resolve_pending > /dev/null 2>&1
+_cm_status=$(awk -F'\t' '$1=="cnamestat.example.com"{print $7}' "$CANONICAL_DNS_TSV")
+_cm_addr=$(awk -F'\t' '$1=="cnamestat.example.com"{print $4}' "$CANONICAL_DNS_TSV")
+_cm_cname=$(awk -F'\t' '$1=="cnamestat.example.com"{print $6}' "$CANONICAL_DNS_TSV")
+_cm_probe=$(canonical_dns_extract_resolved | grep -cx 'cnamestat.example.com' || true)
+t "cname_only + status-pass A becomes resolved" "resolved" "$_cm_status"
+t "merged cname_only row keeps the status-pass address" "93.184.216.34" "$_cm_addr"
+t "merged cname_only row keeps its CNAME" "old.example.net" "$_cm_cname"
+t "merged cname_only host enters the probe set" "1" "$_cm_probe"
+OUTPUT_DIR="$_CM_OUT_SAVE"; CANONICAL_DNS_TSV="$_CM_TSV_SAVE"; HTTPX_META_TSV="$_CM_META_SAVE"
+rm -rf "$_CM"
+
+# An AAAA-only row must keep its AAAA when the A-only status pass also answers:
+# the status merge only fills rows with NO address (A and AAAA both empty).
+_AM="$(mktemp -d)"
+_AM_OUT_SAVE="$OUTPUT_DIR"; _AM_TSV_SAVE="${CANONICAL_DNS_TSV:-}"; _AM_META_SAVE="${HTTPX_META_TSV:-}"
+OUTPUT_DIR="$_AM"; CANONICAL_DNS_TSV="$_AM/canonical_dns.tsv"; HTTPX_META_TSV="$_AM/httpx_metadata.tsv"
+init_canonical_dns
+printf 'aaaastat.example.com\n' > "$_AM/in.txt"
+canonical_dns_add_sources "test" "$_AM/in.txt" "example.com" > /dev/null
+FAKE_DNSX_A="" FAKE_DNSX_CNAME="" \
+FAKE_DNSX_ADDR="aaaastat.example.com=2001:4860:4860::8888" \
+FAKE_DNSX_A_ONLY_STATUS="aaaastat.example.com" \
+FAKE_DNSX_NX="" FAKE_DNSX_NOANSWER="" FAKE_DNSX_SERVFAIL="" FAKE_DNSX_REFUSED="" \
+FAKE_DNSX_FAIL=0 FAKE_DNSX_STATUS_FAIL=0 \
+    canonical_dns_resolve_pending > /dev/null 2>&1
+t "AAAA-only row stays resolved with status-pass A present" "resolved" \
+    "$(awk -F'\t' '$1=="aaaastat.example.com"{print $7}' "$CANONICAL_DNS_TSV")"
+t "AAAA-only row keeps its AAAA (status A does not overwrite it)" "2001:4860:4860::8888" \
+    "$(awk -F'\t' '$1=="aaaastat.example.com"{print $5}' "$CANONICAL_DNS_TSV")"
+t "AAAA-only row gets no A column from the status pass" "" \
+    "$(awk -F'\t' '$1=="aaaastat.example.com"{print $4}' "$CANONICAL_DNS_TSV")"
+t "AAAA-only host stays in the probe set" "1" \
+    "$(canonical_dns_extract_resolved | grep -cx 'aaaastat.example.com' || true)"
+OUTPUT_DIR="$_AM_OUT_SAVE"; CANONICAL_DNS_TSV="$_AM_TSV_SAVE"; HTTPX_META_TSV="$_AM_META_SAVE"
+rm -rf "$_AM"
+
+# ── dnsgen resolution asks A + AAAA + CNAME (4 queries/name) ──────────────────
+t "dnsgen resolution asks A + AAAA + CNAME" "1" \
+    "$(grep -c -- '-a -aaaa -cname -json' "${SCRIPT_DIR}/lib/phase1.sh")"
+t "dnsgen resolve budgets its window for 4 queries per name" "1" \
+    "$(grep -c '_dnsx_scaled_cap "\$perm_count" 4' "${SCRIPT_DIR}/lib/phase1.sh")"
+
+# ── _filter_crawlable_hosts: skip 4xx/5xx/no-response before crawling ─────────
+_FC="$(mktemp -d)"
+cat > "${_FC}/in.txt" <<'FCEOF'
+http://ok.example.com
+https://auth.example.com
+http://forbidden.example.com
+http://redir.example.com
+http://notfound.example.com
+http://err.example.com
+http://slow.example.com
+http://unknown.example.com:8443/x
+FCEOF
+{
+    printf 'hostname\tcdn\ttechnologies\twebserver\tcontent_length\tstatus_code\ttitle\turl\n'
+    printf 'ok.example.com\t\thtml\tnginx\t100\t200\t-\thttp://ok.example.com\n'
+    printf 'auth.example.com\t\thtml\tnginx\t100\t401\t-\thttps://auth.example.com\n'
+    printf 'forbidden.example.com\t\thtml\tnginx\t100\t403\t-\thttp://forbidden.example.com\n'
+    printf 'redir.example.com\t\thtml\tnginx\t100\t302\t-\thttp://redir.example.com\n'
+    printf 'notfound.example.com\t\thtml\tnginx\t100\t404\t-\thttp://notfound.example.com\n'
+    printf 'err.example.com\t\thtml\tnginx\t100\t500\t-\thttp://err.example.com\n'
+    printf 'slow.example.com\t\thtml\tnginx\t\t000\t-\thttp://slow.example.com\n'
+} > "${_FC}/meta.tsv"
+_fc_res="$(cd "$_FC" && _filter_crawlable_hosts in.txt out.txt meta.tsv)"
+t "crawl filter reports kept and dropped" "5 3" "$_fc_res"
+t "crawl filter keeps 200" "1" "$(_count_in "${_FC}/out.txt" 'ok[.]example[.]com')"
+t "crawl filter keeps 401/403" "2" "$(_count_in "${_FC}/out.txt" 'auth[.]example[.]com\|forbidden[.]example[.]com')"
+t "crawl filter keeps redirects" "1" "$(_count_in "${_FC}/out.txt" 'redir[.]example[.]com')"
+t "crawl filter keeps hosts absent from metadata" "1" "$(_count_in "${_FC}/out.txt" 'unknown[.]example[.]com')"
+t "crawl filter drops 404/500/no-response from the output" "0" \
+    "$(_count_in "${_FC}/out.txt" 'notfound[.]example[.]com\|err[.]example[.]com\|slow[.]example[.]com')"
+_fc_off="$(cd "$_FC" && CRAWL_SKIP_4XX=0 _filter_crawlable_hosts in.txt out_off.txt meta.tsv)"
+t "crawl filter can be disabled" "8 0" "$_fc_off"
+_fc_nometa="$(cd "$_FC" && _filter_crawlable_hosts in.txt out_nm.txt no-such-meta.tsv)"
+t "crawl filter without metadata keeps everything" "8 0" "$_fc_nometa"
+# Final line without a trailing newline counts as a record, so dropped is exact.
+printf 'http://keep.example.com\nhttp://gone2.example.com' > "${_FC}/in_nonl.txt"
+{
+    printf 'hostname\tcdn\ttechnologies\twebserver\tcontent_length\tstatus_code\ttitle\turl\n'
+    printf 'keep.example.com\t\thtml\tnginx\t100\t200\t-\thttp://keep.example.com\n'
+    printf 'gone2.example.com\t\thtml\tnginx\t100\t404\t-\thttp://gone2.example.com\n'
+} > "${_FC}/meta_nonl.tsv"
+_fc_nonl="$(cd "$_FC" && _filter_crawlable_hosts in_nonl.txt out_nonl.txt meta_nonl.tsv)"
+t "crawl filter counts a final unterminated line" "1 1" "$_fc_nonl"
+_fc_missing_rc=0
+( set -euo pipefail; cd "$_FC"; _filter_crawlable_hosts no-such-in.txt out_missing.txt no-such-meta.tsv >/dev/null ) || _fc_missing_rc=$?
+t "crawl filter survives a missing input under set -e" "0" "$_fc_missing_rc"
+rm -rf "$_FC"
+
+# ── Stage 4: CeWL overlaps brute force; CeWL-only words resolved incrementally ─
+_S4="$(mktemp -d)"
+mkdir -p "${_S4}/dom/wordlists" "${_S4}/bin"
+# Stale wordlist from an imaginary earlier run: must be discarded before Stage 4.
+printf 'staleonly\n' > "${_S4}/dom/wordlists/cewl_wordlist.txt"
+printf 'http://a.br.test\nhttp://gone.br.test\n' > "${_S4}/dom/live_subdomains_round1.txt"
+{
+    printf 'hostname\tcdn\ttechnologies\twebserver\tcontent_length\tstatus_code\ttitle\turl\n'
+    printf 'a.br.test\t\thtml\tnginx\t100\t200\t-\thttp://a.br.test\n'
+    printf 'gone.br.test\t\thtml\tnginx\t100\t404\t-\thttp://gone.br.test\n'
+} > "${_S4}/dom/httpx_metadata.tsv"
+printf 'base1\ncommon\n' > "${_S4}/base.txt"
+: > "${_S4}/resolvers.txt"
+cat > "${_S4}/bin/cewl" <<'CEWLEOF'
+#!/usr/bin/env bash
+[[ -n "${CEWL_PIDFILE:-}" ]] && echo $$ > "$CEWL_PIDFILE"
+echo "cewl_start $*" >> "$EVENTS"
+# Bounded handshake with the fake dnsx: in the serial (old) pipeline dnsx
+# cannot start until this process exits, so the 5s wait expires and
+# cewl_end precedes dnsx_start (overlap assertion fails). In the concurrent
+# pipeline dnsx starts immediately and both events order deterministically.
+for _ in $(seq 1 50); do
+    grep -q '^dnsx_start' "$EVENTS" 2>/dev/null && break
+    sleep 0.1
+done
+printf 'common\nfromcewl\ncewlonly\n'
+echo "cewl_end" >> "$EVENTS"
+CEWLEOF
+cat > "${_S4}/bin/dnsx" <<'DNSXEOF'
+#!/usr/bin/env bash
+domain=""; wl=""; out=""
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -d) domain="$2"; shift 2 ;;
+        -w) wl="$2"; shift 2 ;;
+        -o) out="$2"; shift 2 ;;
+        *) shift ;;
+    esac
+done
+# Wait for CeWL to start so the overlap assertion is deterministic even on a
+# loaded machine: in the concurrent pipeline CeWL starts first/alongside; in
+# the old serial pipeline its cewl_end already precedes dnsx_start.
+for _ in $(seq 1 30); do
+    grep -q '^cewl_start' "$EVENTS" 2>/dev/null && break
+    sleep 0.1
+done
+echo "dnsx_start $(basename "${wl:-}")" >> "$EVENTS"
+echo "dnsx_words $(tr '\n' ',' < "${wl:-/dev/null}")" >> "$EVENTS"
+sleep 0.3
+: > "$out"
+while IFS= read -r word; do
+    [[ -z "$word" ]] && continue
+    case " ${FAKE_BRUTE_WORDS:-} " in
+        *" $word "*) echo "${word}.${domain}" >> "$out" ;;
+    esac
+done < "${wl:-/dev/null}"
+echo "dnsx_end $(basename "${wl:-}")" >> "$EVENTS"
+DNSXEOF
+chmod +x "${_S4}/bin/cewl" "${_S4}/bin/dnsx"
+(
+    cd "${_S4}/dom" || exit 1
+    export PATH="${_S4}/bin:${PATH}"
+    export EVENTS="${_S4}/events.log"
+    export FAKE_BRUTE_WORDS="base1 fromcewl"
+    export SUBDOMAIN_WORDLIST="${_S4}/base.txt"
+    export RESOLVERS_FILE="${_S4}/resolvers.txt"
+    export OUTPUT_DIR="${_S4}"
+    export CANONICAL_DNS_TSV="${_S4}/canonical.tsv"
+    export CRAWL_ENABLED=true CEWL_ENABLED=true BRUTEFORCE_ENABLED=true
+    export CRAWL_SKIP_4XX=1 PARALLEL_HOSTS=2 DNS_MODE=udp
+    export DNSX_RATE_LIMIT=1200 DNSX_TIMEOUT=60
+    _stage4_brute_force "br.test" 0 > "${_S4}/run.log" 2>&1
+) || true
+t "stage4: base brute hit recorded" "1" "$(_count_in "${_S4}/dom/shuffledns_results.txt" '^base1[.]br[.]test$')"
+t "stage4: CeWL-word incremental hit recorded" "1" "$(_count_in "${_S4}/dom/shuffledns_results.txt" '^fromcewl[.]br[.]test$')"
+t "stage4: recorded wordlist merges base and CeWL words" "4" "$(_lines "${_S4}/dom/wordlists/custom_wordlist.txt")"
+t "stage4: stale CeWL wordlist from an earlier run is discarded" "0" "$(_count_in "${_S4}/dom/wordlists/custom_wordlist.txt" '^staleonly$')"
+t "stage4: cewl_wordlist written" "3" "$(_lines "${_S4}/dom/wordlists/cewl_wordlist.txt")"
+t "stage4: CeWL crawls the 200 host" "1" "$(_count_in "${_S4}/events.log" '^cewl_start .*a[.]br[.]test')"
+t "stage4: CeWL skips the 404 host" "0" "$(_count_in "${_S4}/events.log" '^cewl_start .*gone[.]br[.]test')"
+_s4_bf1=$(grep '^dnsx_words ' "${_S4}/events.log" | sed -n '1p')
+_s4_bf2=$(grep '^dnsx_words ' "${_S4}/events.log" | sed -n '2p')
+t "stage4: main brute pass gets the base wordlist" "1" "$(printf '%s' "$_s4_bf1" | grep -c 'base1,common,')"
+t "stage4: incremental pass gets only CeWL-only words" "1" "$(printf '%s' "$_s4_bf2" | grep -c 'cewlonly,fromcewl,')"
+t "stage4: incremental pass does not re-resolve base words" "0" "$(printf '%s' "$_s4_bf2" | grep -c 'base1,\|common,')"
+_s4_cs=$(grep -n '^cewl_start' "${_S4}/events.log" | head -1 | cut -d: -f1)
+_s4_ce=$(grep -n '^cewl_end' "${_S4}/events.log" | head -1 | cut -d: -f1)
+_s4_ds=$(grep -n '^dnsx_start' "${_S4}/events.log" | head -1 | cut -d: -f1)
+_s4_de=$(grep -n '^dnsx_end' "${_S4}/events.log" | head -1 | cut -d: -f1)
+_s4_overlap=0
+if [[ -n "$_s4_cs" && -n "$_s4_ce" && -n "$_s4_ds" && -n "$_s4_de" ]] \
+   && (( _s4_cs < _s4_de && _s4_ds < _s4_ce )); then
+    _s4_overlap=1
+fi
+t "stage4: CeWL crawl overlaps the main brute pass" "1" "$_s4_overlap"
+
+# Early-exit path: the background build fails before writing anything. The
+# stale wordlist must already be gone (removed before launch) and must not be
+# merged or brute-forced by finalize.
+mkdir -p "${_S4}/dom2/wordlists"
+printf 'staleonly\n' > "${_S4}/dom2/wordlists/cewl_wordlist.txt"
+printf 'http://h.br.test\n' > "${_S4}/dom2/live_subdomains_round1.txt"
+{
+    printf 'hostname\tcdn\ttechnologies\twebserver\tcontent_length\tstatus_code\ttitle\turl\n'
+    printf 'h.br.test\t\thtml\tnginx\t100\t200\t-\thttp://h.br.test\n'
+} > "${_S4}/dom2/httpx_metadata.tsv"
+(
+    cd "${_S4}/dom2" || exit 1
+    export PATH="${_S4}/bin:${PATH}"
+    export EVENTS="${_S4}/events2.log"
+    export FAKE_BRUTE_WORDS=""
+    export SUBDOMAIN_WORDLIST="${_S4}/base.txt"
+    export RESOLVERS_FILE="${_S4}/resolvers.txt"
+    export OUTPUT_DIR="${_S4}"
+    export CANONICAL_DNS_TSV="${_S4}/canonical.tsv"
+    export CRAWL_ENABLED=true CEWL_ENABLED=true BRUTEFORCE_ENABLED=true
+    export CRAWL_SKIP_4XX=1 PARALLEL_HOSTS=2 DNS_MODE=udp
+    export DNSX_RATE_LIMIT=1200 DNSX_TIMEOUT=60
+    _stage4_cewl_build() { return 1; }
+    _stage4_brute_force "br.test" 0 > "${_S4}/run2.log" 2>&1
+) || true
+t "stage4: failed CeWL build leaves no stale wordlist" "0" \
+    "$([[ -e "${_S4}/dom2/wordlists/cewl_wordlist.txt" ]] && echo 1 || echo 0)"
+t "stage4: failed CeWL build does not merge stale words" "0" \
+    "$(_count_in "${_S4}/dom2/wordlists/custom_wordlist.txt" '^staleonly$')"
+
+# Early shell exit after spawning CeWL (unexpected error under set -e): the
+# EXIT trap must stop the background crawl instead of leaving it running.
+mkdir -p "${_S4}/dom3"
+printf 'http://h.br.test\n' > "${_S4}/dom3/live_subdomains_round1.txt"
+{
+    printf 'hostname\tcdn\ttechnologies\twebserver\tcontent_length\tstatus_code\ttitle\turl\n'
+    printf 'h.br.test\t\thtml\tnginx\t100\t200\t-\thttp://h.br.test\n'
+} > "${_S4}/dom3/httpx_metadata.tsv"
+_s4_early_rc=0
+(
+    set -euo pipefail
+    cd "${_S4}/dom3" || exit 1
+    export PATH="${_S4}/bin:${PATH}"
+    export EVENTS="${_S4}/events3.log"
+    export CEWL_PIDFILE="${_S4}/cewl3.pid"
+    export FAKE_BRUTE_WORDS=""
+    export SUBDOMAIN_WORDLIST="${_S4}/base.txt"
+    export RESOLVERS_FILE="${_S4}/resolvers.txt"
+    export OUTPUT_DIR="${_S4}"
+    export CANONICAL_DNS_TSV="${_S4}/canonical.tsv"
+    export CRAWL_ENABLED=true CEWL_ENABLED=true BRUTEFORCE_ENABLED=true
+    export CRAWL_SKIP_4XX=1 PARALLEL_HOSTS=2 DNS_MODE=udp
+    export DNSX_RATE_LIMIT=1200 DNSX_TIMEOUT=60
+    _dnsx_brute_pass() {
+        local _i
+        for _i in $(seq 1 50); do
+            [[ -s "${CEWL_PIDFILE:-/nonexistent}" ]] && break
+            sleep 0.1
+        done
+        return 1
+    }
+    _stage4_brute_force "br.test" 0 > "${_S4}/run3.log" 2>&1
+) || _s4_early_rc=$?
+_s4_cewl_pid="$(cat "${_S4}/cewl3.pid" 2>/dev/null || true)"
+_s4_cewl_alive=0
+if [[ "$_s4_cewl_pid" =~ ^[0-9]+$ ]]; then
+    _s4_cewl_state="$(ps -o stat= -p "$_s4_cewl_pid" 2>/dev/null | tr -d '[:space:]' || true)"
+    if [[ -n "$_s4_cewl_state" && "$_s4_cewl_state" != Z* ]]; then
+        _s4_cewl_alive=1
+        kill -9 "$_s4_cewl_pid" 2>/dev/null || true
+    fi
+fi
+t "stage4: early shell exit kills the background CeWL worker" "0" "$_s4_cewl_alive"
+rm -rf "$_S4"
+
+# ── per-root policy for heavy stages (cloud_enum / port scan) ─────────────────
+_pol_yn() { if "$@"; then echo yes; else echo no; fi; }
+t "root policy: suffix matches" "yes" "$(_pol_yn _root_matches_list sub.example.com example.com)"
+t "root policy: exact matches" "yes" "$(_pol_yn _root_matches_list example.com example.com)"
+t "root policy: non-suffix does not match" "no" "$(_pol_yn _root_matches_list notexample.com example.com)"
+t "root policy: list is trimmed/lowercased and dot-prefixed entries work" "yes" \
+    "$(_pol_yn _root_matches_list www.example.com ' .EXAMPLE.COM , other.org ')"
+t "root policy: empty list matches nothing" "no" "$(_pol_yn _root_matches_list example.com '')"
+t "root policy: wildcard entry matches the apex" "yes" "$(_pol_yn _root_matches_list example.com '*.example.com')"
+# Unquoted word-splitting in the old helper let a `*.example.com` policy entry
+# expand against filenames in the current directory. Run from a directory that
+# contains a matching filename to prove entries are never glob-expanded.
+_PG="$(mktemp -d)"
+: > "${_PG}/decoy.example.com"
+t "root policy: wildcard entry is not pathname-expanded" "yes" \
+    "$(cd "$_PG" && _pol_yn _root_matches_list y.example.com '*.example.com')"
+t "root policy: wildcard does not match a non-matching name via a decoy" "no" \
+    "$(cd "$_PG" && _pol_yn _root_matches_list y.example.com 'zz.example.com *.other.com')"
+rm -rf "$_PG"
+t "root policy: empty include+exclude allows all" "yes" \
+    "$(_pol_yn _root_allowed_by_policy sub.example.com '' '')"
+t "root policy: include restricts" "no" "$(_pol_yn _root_allowed_by_policy a.example.com b.com '')"
+t "root policy: include matches suffix" "yes" "$(_pol_yn _root_allowed_by_policy a.example.com example.com '')"
+t "root policy: exclude wins over include" "no" \
+    "$(_pol_yn _root_allowed_by_policy sub.example.com example.com sub.example.com)"
+t "root policy: exclude keeps other roots" "yes" \
+    "$(_pol_yn _root_allowed_by_policy www.example.com example.com sub.example.com)"
+
+_PR="$(mktemp -d)"
+printf 'alpha.com\nbeta.com\nsub.alpha.com\n' > "${_PR}/roots.txt"
+_pr_counts="$(_filter_roots_by_policy "${_PR}/roots.txt" "${_PR}/kept.txt" "alpha.com" "")"
+t "root policy filter reports kept/dropped roots" "2 1" "$_pr_counts"
+t "root policy filter keeps matching roots" "2" "$(_lines "${_PR}/kept.txt")"
+t "root policy filter drops excluded root" "0" "$(_count_in "${_PR}/kept.txt" 'beta[.]com')"
+_pr_none="$(_filter_roots_by_policy "${_PR}/roots.txt" "${_PR}/all.txt" "" "")"
+t "root policy filter is a no-op with no policy" "3 0" "$_pr_none"
+_pr_missing_rc=0
+( set -euo pipefail; _filter_roots_by_policy "${_PR}/no-such-roots.txt" "${_PR}/missing_out.txt" "x.com" "" >/dev/null ) || _pr_missing_rc=$?
+t "root policy filter survives a missing input under set -e" "0" "$_pr_missing_rc"
+
+printf 'hostname\troot_domain\tdiscovery_sources\tA\tAAAA\tCNAME\tresolution_status\n' > "${_PR}/canonical_dns.tsv"
+printf 'a1.example.com\texample.com\ts\t1.1.1.1\t\t\tresolved\n' >> "${_PR}/canonical_dns.tsv"
+printf 'b1.other.com\tother.com\ts\t2.2.2.2\t\t\tresolved\n' >> "${_PR}/canonical_dns.tsv"
+printf 'shared.example.com\texample.com\ts\t3.3.3.3\t\t\tresolved\n' >> "${_PR}/canonical_dns.tsv"
+printf 'shared.other.com\tother.com\ts\t3.3.3.3\t\t\tresolved\n' >> "${_PR}/canonical_dns.tsv"
+# Blank root_domain: the hostname itself must still match the policy suffix.
+printf 'blank.example.com\t\ts\t6.6.6.6\t\t\tresolved\n' >> "${_PR}/canonical_dns.tsv"
+# Overlapping roots: hostname under sub.example.com assigned parent example.com.
+printf 'deep.sub.example.com\texample.com\ts\t7.7.7.7\t\t\tresolved\n' >> "${_PR}/canonical_dns.tsv"
+cat > "${_PR}/domain_ip_map.txt" <<'IPMEOF'
+a1.example.com 1.1.1.1
+b1.other.com 2.2.2.2
+shared.example.com 3.3.3.3
+shared.other.com 3.3.3.3
+orphan.invalid 4.4.4.4
+blank.example.com 6.6.6.6
+deep.sub.example.com 7.7.7.7
+IPMEOF
+printf '1.1.1.1\n2.2.2.2\n3.3.3.3\n4.4.4.4\n5.5.5.5\n6.6.6.6\n7.7.7.7\n' > "${_PR}/in_ips.txt"
+_pr_ip_inc="$(_filter_ips_by_root_policy "${_PR}/canonical_dns.tsv" "${_PR}/domain_ip_map.txt" \
+    "${_PR}/in_ips.txt" "${_PR}/out_ips.txt" "example.com" "")"
+t "port-scan policy filter reports kept/dropped IPs" "3 4" "$_pr_ip_inc"
+t "port-scan policy keeps the included root's IP" "1" "$(_count_in "${_PR}/out_ips.txt" '^1[.]1[.]1[.]1$')"
+t "port-scan policy matches a blank-root host by hostname" "1" "$(_count_in "${_PR}/out_ips.txt" '^6[.]6[.]6[.]6$')"
+t "port-scan policy refuses an IP shared with a non-included root" "0" "$(_count_in "${_PR}/out_ips.txt" '^3[.]3[.]3[.]3$')"
+t "port-scan policy fails closed on unmapped IPs" "0" "$(_count_in "${_PR}/out_ips.txt" '^5[.]5[.]5[.]5$')"
+_pr_ip_sub="$(_filter_ips_by_root_policy "${_PR}/canonical_dns.tsv" "${_PR}/domain_ip_map.txt" \
+    "${_PR}/in_ips.txt" "${_PR}/out_ips_sub.txt" "sub.example.com" "")"
+t "port-scan policy matches an overlapping root by hostname" "1 6" "$_pr_ip_sub"
+t "overlapping sub-root keeps its host IP" "7.7.7.7" "$(cat "${_PR}/out_ips_sub.txt")"
+_pr_ip_exc="$(_filter_ips_by_root_policy "${_PR}/canonical_dns.tsv" "${_PR}/domain_ip_map.txt" \
+    "${_PR}/in_ips.txt" "${_PR}/out_ips2.txt" "" "other.com")"
+t "port-scan exclude drops the excluded root and shared IP" "3 4" "$_pr_ip_exc"
+t "port-scan exclude fails closed on a hostname absent from canonical TSV" "0" \
+    "$(_count_in "${_PR}/out_ips2.txt" '^4[.]4[.]4[.]4$')"
+_pr_ip_none="$(_filter_ips_by_root_policy "${_PR}/canonical_dns.tsv" "${_PR}/domain_ip_map.txt" \
+    "${_PR}/in_ips.txt" "${_PR}/out_ips3.txt" "" "")"
+t "port-scan policy is a no-op with no policy" "7 0" "$_pr_ip_none"
+rm -rf "$_PR"
+
+_pa="$( ( CLOUD_ENUM_ROOTS=""; CLOUD_ENUM_EXCLUDE_ROOTS=""; PORT_SCAN_ROOTS=""; PORT_SCAN_EXCLUDE_ROOTS=""; CRAWL_SKIP_4XX=1; \
+    parse_args --cloud-enum-roots a.com,b.com --cloud-enum-exclude-roots c.com \
+               --port-scan-roots d.com --port-scan-exclude-roots e.com --crawl-include-errors; \
+    printf '%s|%s|%s|%s|%s\n' "$CLOUD_ENUM_ROOTS" "$CLOUD_ENUM_EXCLUDE_ROOTS" "$PORT_SCAN_ROOTS" "$PORT_SCAN_EXCLUDE_ROOTS" "$CRAWL_SKIP_4XX" ) 2>/dev/null )"
+t "new heavy-stage policy flags parse" "a.com,b.com|c.com|d.com|e.com|0" "$_pa"
+_pol_bad_rc=0
+( DOMAINS="example.com"; CLOUD_ENUM_ROOTS=","; validate_args >/dev/null 2>&1 ) || _pol_bad_rc=$?
+t "policy list with no valid roots is rejected" "1" "$_pol_bad_rc"
+_pol_ws_rc=0
+( DOMAINS="example.com"; PORT_SCAN_ROOTS="  "; validate_args >/dev/null 2>&1 ) || _pol_ws_rc=$?
+t "whitespace-only policy list is rejected" "1" "$_pol_ws_rc"
+t "phase2 applies the root policy to cloud_enum keywords" "1" \
+    "$(grep -cE '^[[:space:]]*[^#[:space:]].*_filter_roots_by_policy "\$root_domains_file"' "${SCRIPT_DIR}/lib/phase2.sh")"
+t "phase3 applies the root policy to port-scan candidates" "1" \
+    "$(grep -cE '^[[:space:]]*[^#[:space:]].*_filter_ips_by_root_policy "\$dns_tsv"' "${SCRIPT_DIR}/lib/phase3.sh")"
+
+# ── domain watchdog kills background stage children, not only the shell ──────
+_WD="$(mktemp -d)"
+mkdir -p "$_WD/out/phase1"
+printf 'a.test\n' > "$_WD/domains.txt"
+(
+    export OUTPUT_DIR="$_WD/out"
+    process_domain() {
+        local d="$1" pdir="$2"
+        mkdir -p "$pdir/$d"
+        sleep 30 &
+        echo $! > "$_WD/child.pid"
+        # Ignores SIGTERM: must still be reached by the KILL phase of the
+        # watchdog's snapshot-based escalation after its parent dies.
+        bash -c 'trap "" TERM; sleep 30' &
+        echo $! > "$_WD/stubborn.pid"
+        sleep 30
+    }
+    PARALLEL_DOMAINS=1 DOMAIN_TIMEOUT=1 METHO_WATCHDOG_GRACE=1 run_phase1 "$_WD/domains.txt" > "$_WD/run.log" 2>&1
+) || true
+_wd_pid_state() {
+    local p="$1" st
+    [[ "$p" =~ ^[0-9]+$ ]] || { echo DEAD; return 0; }
+    st="$(ps -o stat= -p "$p" 2>/dev/null | tr -d '[:space:]' || true)"
+    if [[ -n "$st" && "$st" != Z* ]]; then echo ALIVE; else echo DEAD; fi
+}
+_wd_pid="$(cat "$_WD/child.pid" 2>/dev/null || true)"
+_wd_alive=0
+[[ "$(_wd_pid_state "$_wd_pid")" == ALIVE ]] && { _wd_alive=1; kill -9 "$_wd_pid" 2>/dev/null || true; }
+t "domain watchdog kills background child processes" "0" "$_wd_alive"
+_wd_stubborn="$(cat "$_WD/stubborn.pid" 2>/dev/null || true)"
+_wd_stubborn_alive=0
+[[ "$(_wd_pid_state "$_wd_stubborn")" == ALIVE ]] && { _wd_stubborn_alive=1; kill -9 "$_wd_stubborn" 2>/dev/null || true; }
+t "domain watchdog KILLs a TERM-ignoring descendant" "0" "$_wd_stubborn_alive"
+t "domain watchdog removes its fired marker" "0" "$(ls -a "$_WD/out/phase1" 2>/dev/null | grep -c 'watchdog_fired' || true)"
+rm -rf "$_WD"
 
 echo ""
 echo "RESULT: $PASS passed, $FAIL failed"

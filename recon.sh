@@ -83,6 +83,9 @@ fi
 # declared inline at their call site or absent from this banner entirely.
 log_info "Budgets:    domain ${DOMAIN_TIMEOUT}s, crawl ${CRAWL_STAGE_TIMEOUT}s, github ${GITHUB_SUBDOMAINS_TIMEOUT}s, cloud_enum ${CLOUD_ENUM_TIMEOUT}s"
 log_info "Crawl caps: CeWL ${CEWL_MAX_HOSTS:-300}, Katana/SubDomainizer ${CRAWL_MAX_HOSTS:-300} hosts (0=unlimited)"
+[[ "${CRAWL_SKIP_4XX:-1}" != "1" ]] && log_info "Crawl filter: 4xx/5xx/no-response hosts kept (--crawl-include-errors)"
+[[ -n "${CLOUD_ENUM_ROOTS:-}" || -n "${CLOUD_ENUM_EXCLUDE_ROOTS:-}" ]] && log_info "Cloud_enum root policy: include=${CLOUD_ENUM_ROOTS:-all}, exclude=${CLOUD_ENUM_EXCLUDE_ROOTS:-none}"
+[[ -n "${PORT_SCAN_ROOTS:-}" || -n "${PORT_SCAN_EXCLUDE_ROOTS:-}" ]] && log_info "Port-scan root policy: include=${PORT_SCAN_ROOTS:-all}, exclude=${PORT_SCAN_EXCLUDE_ROOTS:-none}"
 [[ -n "$SUBFASTER_PROVIDER_CONFIG" ]] && log_info "Subfaster config: ${SUBFASTER_PROVIDER_CONFIG}"
 [[ -n "$PASSIVE_PROXY" ]] && log_info "Passive proxy: ${PASSIVE_PROXY} (crt.name, GitHub, subfaster, waymore only — scanning stays direct)"
 [[ -n "$ASN_CONFIG_FILE" ]] && log_info "ASN config: ${ASN_CONFIG_FILE}"

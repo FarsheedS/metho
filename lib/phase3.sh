@@ -447,6 +447,20 @@ run_phase3() {
     # Build the classification datasets using write_ip_datasets from lib/classify.sh
     write_ip_datasets "${pdir}/domain_ip_map.txt" "${pdir}/ip_asn_map.txt" "${pdir}"
 
+    # Per-root port-scan policy: restrict candidate IPs to roots allowed by
+    # --port-scan-roots / --port-scan-exclude-roots (default: all roots). An IP
+    # is kept only when every hostname mapped to it is allowed, so a shared
+    # server that also hosts an excluded root is not scanned.
+    if [[ -n "${PORT_SCAN_ROOTS:-}" || -n "${PORT_SCAN_EXCLUDE_ROOTS:-}" ]]; then
+        local _pt_counts _pt_kept _pt_dropped
+        _pt_counts=$(_filter_ips_by_root_policy "$dns_tsv" "${pdir}/domain_ip_map.txt" \
+            "${pdir}/nmap_candidates.txt" "${pdir}/nmap_candidates.policy.txt" \
+            "$PORT_SCAN_ROOTS" "$PORT_SCAN_EXCLUDE_ROOTS")
+        _pt_kept="${_pt_counts%% *}"; _pt_dropped="${_pt_counts##* }"
+        log_info "  Port-scan root policy: kept ${_pt_kept} candidate IP(s), excluded ${_pt_dropped} (roots=${PORT_SCAN_ROOTS:-all}, exclude=${PORT_SCAN_EXCLUDE_ROOTS:-none})"
+        mv "${pdir}/nmap_candidates.policy.txt" "${pdir}/nmap_candidates.txt"
+    fi
+
     # ── Stage 4: Port Scan on Nmap Candidates ───────────────────────────────
     # Two-phase scanning: naabu (fast SYN scan, top 1000 ports) discovers
     # open ports quickly, then nmap -sV does service/version detection on

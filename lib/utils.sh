@@ -630,6 +630,160 @@ filter_in_scope_hostnames() {
     sort -u "$output" -o "$output" 2>/dev/null || true
 }
 
+# ── Per-root policy for heavy stages (cloud_enum, port scan) ──────────────────
+# Heavy target-facing stages can be restricted to a subset of the run's root
+# domains without splitting the run in two: recon still covers every root,
+# while cloud_enum keywords and port-scan candidates are limited to the roots
+# named here. Lists are comma-separated root domains; an empty include list
+# means "all roots", and an exclude always wins over an include. Matching is
+# exact-root or ".root" suffix (case-insensitive), like match_root_domain.
+_root_matches_list() { # <host_or_root> <comma_list>
+    local h="${1:-}" list="${2:-}" rule
+    h="${h#\*.}"
+    h=$(printf '%s' "${h%.}" | tr '[:upper:]' '[:lower:]')
+    [[ -n "$h" && -n "$list" ]] || return 1
+    local -a _rules=()
+    IFS=',' read -ra _rules <<< "$list"
+    for rule in "${_rules[@]}"; do
+        rule="${rule//[[:space:]]/}"
+        rule="${rule#\*.}"
+        rule="${rule#.}"
+        rule="${rule%.}"
+        rule=$(printf '%s' "$rule" | tr '[:upper:]' '[:lower:]')
+        [[ -z "$rule" ]] && continue
+        if [[ "$h" == "$rule" || "$h" == *".$rule" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+_root_allowed_by_policy() { # <host_or_root> <include_csv> <exclude_csv>
+    local h="${1:-}" inc="${2:-}" exc="${3:-}"
+    if [[ -n "$exc" ]] && _root_matches_list "$h" "$exc"; then
+        return 1
+    fi
+    if [[ -n "$inc" ]]; then
+        _root_matches_list "$h" "$inc" || return 1
+    fi
+    return 0
+}
+
+# Count newline-terminated or final unterminated records in a file; echoes 0
+# for a missing/unreadable file and never fails (safe under set -euo pipefail).
+_count_records() { # <file>
+    local n
+    n=$(awk 'END { print NR }' "${1:-}" 2>/dev/null || true)
+    [[ "$n" =~ ^[0-9]+$ ]] || n=0
+    echo "$n"
+}
+
+# Filter a root-domains file by the policy. Echoes "<kept> <dropped>".
+_filter_roots_by_policy() { # <input_roots> <output_roots> <include_csv> <exclude_csv>
+    local input="$1" output="$2" inc="${3:-}" exc="${4:-}"
+    local total=0 kept=0 dropped=0 line
+    if [[ ! -r "$input" ]]; then
+        : > "$output" 2>/dev/null || true
+        echo "0 0"
+        return 0
+    fi
+    total=$(_count_records "$input")
+    if [[ -z "$inc" && -z "$exc" ]]; then
+        cp "$input" "$output" 2>/dev/null || : > "$output"
+        echo "${total} 0"
+        return 0
+    fi
+    : > "$output"
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ -z "${line//[[:space:]]/}" ]] && continue
+        if _root_allowed_by_policy "$line" "$inc" "$exc"; then
+            printf '%s\n' "$line" >> "$output"
+            kept=$((kept + 1))
+        else
+            dropped=$((dropped + 1))
+        fi
+    done < "$input"
+    echo "$kept $dropped"
+}
+
+# Filter port-scan candidate IPs by the root policy of the hostnames that map
+# to each IP in the canonical dataset. An IP is kept only when EVERY hostname
+# mapped to it belongs to an allowed root — a shared server that also hosts an
+# excluded root is not scanned — and IPs with no mapping are dropped (fail
+# closed). Echoes "<kept> <dropped>".
+_filter_ips_by_root_policy() { # <dns_tsv> <domain_ip_map> <input_ips> <output_ips> <include_csv> <exclude_csv>
+    local dns_tsv="$1" dom_ip="$2" input="$3" output="$4" inc="${5:-}" exc="${6:-}"
+    local total=0 kept=0 dropped=0 _df
+    total=$(_count_records "$input")
+    if [[ -z "$inc" && -z "$exc" ]]; then
+        cp "$input" "$output" 2>/dev/null || : > "$output"
+        echo "${total} 0"
+        return 0
+    fi
+    _df="${output}.dropped"
+    rm -f "$_df"
+    awk -F'\t' -v INC="$inc" -v EXC="$exc" -v DROPPED_FILE="$_df" '
+        function norm(s) { s = tolower(s); gsub(/^[ \t]+|[ \t]+$/, "", s); sub(/^[*][.]/, "", s); return s }
+        function matches(h, list,   n, arr, i, rule) {
+            n = split(list, arr, ",")
+            for (i = 1; i <= n; i++) {
+                rule = arr[i]
+                gsub(/[ \t]/, "", rule)
+                sub(/^[*][.]/, "", rule); sub(/^\./, "", rule); sub(/\.$/, "", rule)
+                rule = tolower(rule)
+                if (rule == "") continue
+                if (h == rule) return 1
+                if (length(h) > length(rule) && substr(h, length(h) - length(rule)) == "." rule) return 1
+            }
+            return 0
+        }
+        # Policy matches against the mapped HOSTNAME as well as its root_domain:
+        # the hostname suffix is authoritative when root_domain is blank or
+        # assigned to a parent/overlapping root (e.g. --domains example.com,sub.example.com).
+        # A hostname absent from the canonical TSV is unknown and always fails
+        # closed, including under an exclude-only policy.
+        function allowed(h, r, known) {
+            if (!known) return 0
+            if (EXC != "" && (matches(h, EXC) || (r != "" && matches(r, EXC)))) return 0
+            if (INC != "") return (matches(h, INC) || (r != "" && matches(r, INC))) ? 1 : 0
+            return 1
+        }
+        FILENAME == ARGV[1] {
+            if ($1 == "hostname" && $2 == "root_domain") next
+            root[norm($1)] = norm($2)
+            next
+        }
+        FILENAME == ARGV[2] {
+            # domain_ip_map.txt is "hostname IP" (space-separated, not TSV),
+            # while the canonical TSV read above is tab-separated.
+            line = $0
+            gsub(/^[ \t]+|[ \t]+$/, "", line)
+            split(line, f, /[ \t]+/)
+            h = norm(f[1])
+            ip = norm(f[2])
+            if (h == "" || ip == "") next
+            mapped[ip] = 1
+            known = (h in root)
+            r = known ? root[h] : ""
+            if (allowed(h, r, known)) good[ip] = 1
+            else bad[ip] = 1
+            next
+        }
+        {
+            ip = norm($0)
+            if (ip == "") next
+            if ((ip in mapped) && (ip in good) && !(ip in bad)) print ip
+            else dropped++
+        }
+        END { print dropped + 0 > DROPPED_FILE; close(DROPPED_FILE) }
+    ' "$dns_tsv" "$dom_ip" "$input" > "$output" 2>/dev/null || : > "$output"
+    dropped=$( { cat "$_df" 2>/dev/null || :; } | tr -d '[:space:]' ) || dropped=0
+    rm -f "$_df"
+    [[ "$dropped" =~ ^[0-9]+$ ]] || dropped=0
+    kept=$(_count_records "$output")
+    echo "$kept $dropped"
+}
+
 # ── crt.name Certificate Transparency query ──────────────────────────────────
 # Queries the crt.name API for a root domain and extracts in-scope hostnames.
 # Usage: crtname_query <domain> <output_hostnames_file> <raw_json_file>
@@ -826,10 +980,7 @@ bounded_parallel() {
         # file per host and the caller concatenates whatever exists, so a killed
         # host yields "no words from that host", never a corrupt wordlist.
         if [[ ${#_pids[@]} -gt 0 ]]; then
-            local _p
-            for _p in "${_pids[@]}"; do _metho_kill_tree "$_p"; done
-            sleep 2
-            for _p in "${_pids[@]}"; do _metho_kill_tree "$_p" KILL; done
+            _metho_kill_pids_escalate 2 "${_pids[@]}"
         fi
         # The `${arr[@]+…}` guard is not decoration: an empty array expansion is
         # FATAL under `set -u` on bash < 4.4, and the deadline-already-spent case
@@ -862,6 +1013,83 @@ _metho_kill_tree() { # <pid> [TERM|KILL]
         _metho_kill_tree "$child" "$sig"
     done
     kill -"$sig" "$pid" 2>/dev/null || true
+}
+
+# Collect a process tree, leaves first. Prints one PID per line.
+_metho_collect_tree() { # <pid>
+    local pid="${1:-}" child
+    [[ "$pid" =~ ^[0-9]+$ ]] || return 0
+    for child in $(pgrep -P "$pid" 2>/dev/null || true); do
+        _metho_collect_tree "$child"
+    done
+    echo "$pid"
+}
+
+# Is the PID alive as a real (non-zombie) process?
+_metho_pid_alive() { # <pid>
+    local p="${1:-}" st
+    [[ "$p" =~ ^[0-9]+$ ]] || return 1
+    kill -0 "$p" 2>/dev/null || return 1
+    st=$(ps -o stat= -p "$p" 2>/dev/null | tr -d '[:space:]' || true)
+    if [[ -z "$st" || "$st" == Z* ]]; then
+        return 1
+    fi
+    return 0
+}
+
+# TERM a SNAPSHOT of the roots' process trees, wait up to <grace> seconds for
+# them to exit, then KILL whatever from that snapshot is still alive.
+#
+# The snapshot is taken before signalling on purpose. The old
+# "kill tree TERM; sleep; kill tree KILL" pattern walked children of the dead
+# root a second time: a descendant that ignores TERM was reparented when its
+# parent shell died, so the second walk found nothing and the orphan survived.
+# Keeping the PIDs lets the KILL phase reach it regardless of reparenting.
+_metho_kill_pids_escalate() { # <grace_seconds> <root pid...>
+    local grace="${1:-10}"
+    shift 2>/dev/null || true
+    [[ "$grace" =~ ^[0-9]+$ ]] || grace=10
+    local -a pids=()
+    local root p
+    for root in "$@"; do
+        [[ "$root" =~ ^[0-9]+$ ]] || continue
+        while IFS= read -r p; do
+            if [[ "$p" =~ ^[0-9]+$ ]]; then
+                pids+=("$p")
+            fi
+        done < <(_metho_collect_tree "$root")
+    done
+    [[ ${#pids[@]} -gt 0 ]] || return 0
+    for p in "${pids[@]}"; do
+        kill -TERM "$p" 2>/dev/null || true
+    done
+    local ticks=$(( grace * 5 )) i=0 any
+    while (( i < ticks )); do
+        any=0
+        for p in "${pids[@]}"; do
+            if _metho_pid_alive "$p"; then
+                any=1
+                break
+            fi
+        done
+        if (( any == 0 )); then
+            return 0
+        fi
+        sleep 0.2 2>/dev/null || sleep 1
+        i=$(( i + 1 ))
+    done
+    for p in "${pids[@]}"; do
+        if _metho_pid_alive "$p"; then
+            kill -KILL "$p" 2>/dev/null || true
+        fi
+    done
+    return 0
+}
+
+_metho_kill_tree_escalate() { # <pid> [grace_seconds]
+    local root="${1:-}" grace="${2:-10}"
+    [[ "$root" =~ ^[0-9]+$ ]] || return 0
+    _metho_kill_pids_escalate "$grace" "$root"
 }
 
 # Wait for specific PIDs only, never for "all children".
@@ -969,15 +1197,17 @@ RATE_LIMIT="${RATE_LIMIT:-100}"
 # is the aggregate resolver-facing limit; Phase 1 divides it across workers.
 # Keep it positive; set it lower only if your resolver provider asks.
 DNSX_RATE_LIMIT="${DNSX_RATE_LIMIT:-120}"
-# Opt-in switches for stages that cannot enforce an exact request rate:
-# CeWL (no delay/rate option), SubDomainizer (no rate option), cloud_enum
+# Switches for stages that cannot enforce an exact request rate:
+# CeWL (no delay/rate option), SubDomainizer (no rate option), cloud_enum.
 # Open/coverage-first: CeWL, SubDomainizer and cloud_enum run by default (as
-# before the VDP-safe branch). Disable per-run where a program forbids them.
+# before the VDP-safe branch). Disable per-run (CEWL_ENABLED=false etc.)
+# where a program forbids them; --with-* flags remain as explicit enables.
 CEWL_ENABLED="${CEWL_ENABLED:-true}"
 SUBDOMAINIZER_ENABLED="${SUBDOMAINIZER_ENABLED:-true}"
 CLOUD_ENUM_ENABLED="${CLOUD_ENUM_ENABLED:-true}"
 # Stage switches for reducing active surface. --no-crawl disables Katana (and
-# the opt-in crawlers); --no-bruteforce disables the DNS wordlist sweep.
+# CeWL/SubDomainizer, which are gated on CRAWL_ENABLED); --no-bruteforce
+# disables the DNS wordlist sweep (and CeWL, which feeds it).
 CRAWL_ENABLED="${CRAWL_ENABLED:-true}"
 BRUTEFORCE_ENABLED="${BRUTEFORCE_ENABLED:-true}"
 # Optional path to a custom subdomain wordlist for the Stage 4 DNS brute force.
@@ -1037,6 +1267,16 @@ HTTPX_THREADS_MAX="${HTTPX_THREADS_MAX:-200}"
 CHECKPOINT_TIMEOUT="${CHECKPOINT_TIMEOUT:-30}"
 OUTPUT_DIR="/output"
 CLOUD_ENUM_KEYWORDS="${CLOUD_ENUM_KEYWORDS:-}"
+# Per-root policy for the heavy stages: comma-separated roots. Empty include
+# means all roots; exclude wins over include. cloud_enum only derives keywords
+# from CLOUD_ENUM_ROOTS \ CLOUD_ENUM_EXCLUDE_ROOTS, and port scanning only
+# keeps candidate IPs whose mapped hostnames are all in allowed roots under
+# PORT_SCAN_ROOTS \ PORT_SCAN_EXCLUDE_ROOTS. Explicitly supplied
+# CLOUD_ENUM_KEYWORDS are never filtered.
+CLOUD_ENUM_ROOTS="${CLOUD_ENUM_ROOTS:-}"
+CLOUD_ENUM_EXCLUDE_ROOTS="${CLOUD_ENUM_EXCLUDE_ROOTS:-}"
+PORT_SCAN_ROOTS="${PORT_SCAN_ROOTS:-}"
+PORT_SCAN_EXCLUDE_ROOTS="${PORT_SCAN_EXCLUDE_ROOTS:-}"
 PORT_SCAN="${PORT_SCAN:-true}"
 # Hard off-switch for dnsgen permutation brute force (Stage 4b). Independent of
 # DNSGEN_SKIP_THRESHOLD: when true, permutation is skipped for every domain
@@ -1086,6 +1326,10 @@ DOH_PROXY_THREADS="${DOH_PROXY_THREADS:-$(_doh_proxy_threads_default)}"
 # orders the input so these slots are spent on hosts that serve real content.
 CEWL_MAX_HOSTS="${CEWL_MAX_HOSTS:-300}"
 CRAWL_MAX_HOSTS="${CRAWL_MAX_HOSTS:-300}"
+# Before a crawl stage (CeWL, Katana, SubDomainizer) spends its cap on a host,
+# drop hosts httpx already saw answering 4xx (other than 401/403), 5xx, or
+# not at all. 0 disables the pre-filter (old behaviour: every live host kept).
+CRAWL_SKIP_4XX="${CRAWL_SKIP_4XX:-1}"
 # Wall-clock cap (seconds) for each crawl stage, independent of DOMAIN_TIMEOUT.
 # A host-count cap alone is not enough: per-host caps of 600s (CeWL/Katana)
 # multiply by the host count and can still outlast the domain budget.
@@ -1323,6 +1567,11 @@ parse_args() {
             --httpx-threads)  _require_int "$1" "$2"; HTTPX_THREADS="$2"; shift 2 ;;
             --cewl-max-hosts) _require_int "$1" "$2"; CEWL_MAX_HOSTS="$2"; shift 2 ;;
             --crawl-max-hosts) _require_int "$1" "$2"; CRAWL_MAX_HOSTS="$2"; shift 2 ;;
+            --crawl-include-errors) CRAWL_SKIP_4XX=0; shift ;;
+            --cloud-enum-roots) CLOUD_ENUM_ROOTS="$2"; shift 2 ;;
+            --cloud-enum-exclude-roots) CLOUD_ENUM_EXCLUDE_ROOTS="$2"; shift 2 ;;
+            --port-scan-roots) PORT_SCAN_ROOTS="$2"; shift 2 ;;
+            --port-scan-exclude-roots) PORT_SCAN_EXCLUDE_ROOTS="$2"; shift 2 ;;
             --nmap-top-ports) _require_int "$1" "$2"; NMAP_TOP_PORTS="$2"; shift 2 ;;
             --timeout)        _require_int "$1" "$2"; CHECKPOINT_TIMEOUT="$2"; shift 2 ;;
             --output)         OUTPUT_DIR="$2"; shift 2 ;;
@@ -1356,11 +1605,11 @@ parse_args() {
                 echo "  --skip-phase {1,2,3}      Skip specific phase(s)"
                 echo "  --skip-cloud              Shorthand for --skip-phase 2"
                 echo "  --no-port-scan            Skip port scanning phase"
-                echo "  --no-crawl                Skip Katana (and opt-in CeWL/SubDomainizer) web crawling"
+                echo "  --no-crawl                Skip Katana (and CeWL/SubDomainizer) web crawling"
                 echo "  --no-bruteforce           Skip the dnsx wordlist brute-force stage"
-                echo "  --with-cewl               Enable CeWL wordlist generation (OFF by default: CeWL has no rate limiter)"
-                echo "  --with-subdomainizer      Enable SubDomainizer JS scanning (OFF by default: no rate limiter)"
-                echo "  --with-cloud-enum         Enable cloud_enum bucket brute force (OFF by default: third-party cloud targets, no rps cap)"
+                echo "  --with-cewl               CeWL wordlist generation (enabled by default; CEWL_ENABLED=false disables — no rate limiter)"
+                echo "  --with-subdomainizer      SubDomainizer JS scanning (enabled by default; SUBDOMAINIZER_ENABLED=false disables — no rate limiter)"
+                echo "  --with-cloud-enum         cloud_enum bucket brute force (enabled by default; CLOUD_ENUM_ENABLED=false disables — third-party targets, no rps cap)"
                 echo "  --wordlist FILE           Wordlist for Stage 4 DNS brute force (default: bundled 5,000-word list)"
                 echo "  --dns-rate-limit N        Aggregate dnsx queries/second to public resolvers (default: 120; default"
                 echo "                            is divided across parallel domain workers). Independent of --rate-limit,"
@@ -1372,8 +1621,8 @@ parse_args() {
                 echo "                            (status 'bogon'). They are unreachable from the internet but"
                 echo "                            reachable on a network routed into the target's private/CGNAT"
                 echo "                            space. HTTP only — they are still never port-scanned." 
-                echo "  --threads N               Cloud_Enum thread count (default: 1; only used with"
-                echo "                            --with-cloud-enum). dnsx concurrency is transport-aware — see"
+                echo "  --threads N               Cloud_Enum thread count (default: 1; only used when cloud_enum is enabled)."
+                echo "                            dnsx concurrency is transport-aware — see"
                 echo "                            DNSX_THREADS_DOH/_UDP; dnsx rate is --dns-rate-limit"
                 echo "  --parallel-hosts N         Hosts crawled in parallel per tool (default: 5)"
                 echo "  --parallel-domains N       Root domains processed in parallel in Phase 1 (default: 3; use 1 for a single-worker run)."
@@ -1402,6 +1651,17 @@ parse_args() {
                 echo "                            wordlist (default: 300; 0=unlimited)"
                 echo "  --crawl-max-hosts N       Max live hosts Katana/SubDomainizer may crawl"
                 echo "                            (default: 300; 0=unlimited)"
+                echo "  --crawl-include-errors    Keep 4xx/5xx/no-response hosts in crawl input"
+                echo "                            (default pre-filters them before CeWL/Katana/"
+                echo "                            SubDomainizer; CRAWL_SKIP_4XX=0 also disables)"
+                echo "  --cloud-enum-roots LIST   Comma-separated roots whose keywords feed cloud_enum"
+                echo "                            (default: all roots; explicit --cloud-enum-keywords"
+                echo "                            are always kept)"
+                echo "  --cloud-enum-exclude-roots LIST  Exclude these roots from cloud_enum keywords"
+                echo "  --port-scan-roots LIST    Comma-separated roots whose IPs may be port-scanned"
+                echo "                            (default: all roots; an IP shared with an excluded"
+                echo "                            or non-included root is not scanned)"
+                echo "  --port-scan-exclude-roots LIST  Exclude these roots from port scanning"
                 echo "  --nmap-top-ports N        Cap nmap -sV to the N most-common open ports (default: 100; 0=no cap)"
                 echo "  --timeout N               Checkpoint auto-continue seconds (default: 30)"
                 echo "  --output DIR              Output directory (default: /output)"
@@ -1456,6 +1716,30 @@ validate_args() {
         d="${d,,}"
         [[ "$d" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$ ]]
     }
+    # Per-root policy lists for heavy stages: validate every entry up front so a
+    # typo cannot silently exclude or include the wrong roots.
+    for _pol_name in CLOUD_ENUM_ROOTS CLOUD_ENUM_EXCLUDE_ROOTS PORT_SCAN_ROOTS PORT_SCAN_EXCLUDE_ROOTS; do
+        _pol_val="${!_pol_name:-}"
+        [[ -z "$_pol_val" ]] && continue
+        # A non-empty list of only commas/whitespace would otherwise pass
+        # validation and silently match no root (for an include list that
+        # disables the stage entirely), so require at least one valid entry.
+        _pol_valid=0
+        IFS=',' read -ra _pol_list <<< "$_pol_val"
+        for _d in "${_pol_list[@]}"; do
+            _d="$(printf '%s' "$_d" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+            [[ -z "$_d" ]] && continue
+            if ! _metho_valid_root "$_d"; then
+                log_error "Invalid root in ${_pol_name}: '$_d' (expected a hostname like example.com)"
+                exit 1
+            fi
+            _pol_valid=$((_pol_valid + 1))
+        done
+        if [[ "$_pol_valid" -eq 0 ]]; then
+            log_error "Invalid ${_pol_name}: no root domains specified (got '${_pol_val}')"
+            exit 1
+        fi
+    done
     if [[ -n "$DOMAINS" ]]; then
         IFS=',' read -ra _dlist <<< "$DOMAINS"
         for _d in "${_dlist[@]}"; do
@@ -1839,6 +2123,53 @@ _rank_crawl_candidates() { # <input_urls> <metadata_tsv> <output>
         | cut -f5- > "$output" 2>/dev/null || cp "$input" "$output" 2>/dev/null || :
     [[ -s "$output" ]] || cp "$input" "$output" 2>/dev/null || : > "$output"
     return 0
+}
+
+# Drop hosts that httpx already answered with an uncrawlable status before a
+# crawl stage spends its cap and its wall-clock on them: 4xx other than
+# 401/403, 5xx, and hosts whose recorded status is 000/0/empty (no response).
+# Hosts absent from the metadata are kept: the metadata only holds hosts that
+# answered at least once, so a missing row is not evidence of an error page.
+# Set CRAWL_SKIP_4XX=0 to keep every live host (old behaviour).
+# Echoes "<kept> <dropped>".
+_filter_crawlable_hosts() { # <input_urls> <output> [metadata_tsv]
+    local input="$1" output="$2" meta="${3:-httpx_metadata.tsv}"
+    local total=0 kept=0 dropped=0
+    total=$(_count_records "$input")
+    if [[ "${CRAWL_SKIP_4XX:-1}" != "1" ]] || [[ ! -s "$meta" ]] || (( $(_count_records "$meta") < 2 )); then
+        cp "$input" "$output" 2>/dev/null || cat "$input" > "$output" 2>/dev/null || : > "$output"
+        echo "${total} 0"
+        return 0
+    fi
+    awk -F'\t' '
+        function uncrawlable(s) {
+            gsub(/[ \t]/, "", s)
+            if (s == "" || s == "000" || s == "0") return 1
+            if (s ~ /^[45][0-9][0-9]$/ && s != "401" && s != "403") return 1
+            return 0
+        }
+        FILENAME == ARGV[1] {
+            if (FNR == 1 && $1 == "hostname") next
+            h = tolower($1)
+            sub(/\.$/, "", h)
+            if (h == "") next
+            st[h] = $6
+            known[h] = 1
+            next
+        }
+        {
+            h = tolower($0)
+            sub(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//, "", h)
+            sub(/[\/:?].*$/, "", h)
+            sub(/\.$/, "", h)
+            if ((h in known) && uncrawlable(st[h])) next
+            print
+        }
+    ' "$meta" "$input" > "$output" 2>/dev/null || cp "$input" "$output" 2>/dev/null || : > "$output"
+    kept=$(_count_records "$output")
+    dropped=$(( total - kept ))
+    (( dropped < 0 )) && dropped=0
+    echo "$kept $dropped"
 }
 
 # Cap a live-host list for a crawling stage. Echoes "<kept> <total>".

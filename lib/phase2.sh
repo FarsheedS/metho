@@ -145,7 +145,7 @@ run_phase2() {
     #   -f json     structured output for jq parsing
     #   -t N        threads
     if [[ "$CLOUD_ENUM_ENABLED" != "true" ]]; then
-        log_skip "Stage 2: Cloud_Enum skipped (disabled by default; enable with --with-cloud-enum)"
+        log_skip "Stage 2: Cloud_Enum skipped (disabled via CLOUD_ENUM_ENABLED=false)"
     elif [[ -f /opt/tools/cloud_enum/cloud_enum.py ]]; then
         log_info "Stage 2: Cloud_Enum brute force"
         log_warn "  Cloud_Enum has no request-rate option and probes third-party cloud providers — ensure the program permits it"
@@ -160,10 +160,23 @@ run_phase2() {
             ce_kw+=("${_tmp[@]}")
         fi
         if [[ -s "$root_domains_file" ]]; then
+            # Per-root policy: only roots allowed by --cloud-enum-roots /
+            # --cloud-enum-exclude-roots contribute keywords (default: all).
+            # Explicitly supplied CLOUD_ENUM_KEYWORDS above are never filtered.
+            local _ce_roots_file="${pdir}/.cloud_enum_roots.txt"
+            local _ce_root_counts _ce_root_kept _ce_root_dropped
+            _ce_root_counts=$(_filter_roots_by_policy "$root_domains_file" "$_ce_roots_file" \
+                "${CLOUD_ENUM_ROOTS:-}" "${CLOUD_ENUM_EXCLUDE_ROOTS:-}")
+            _ce_root_kept="${_ce_root_counts%% *}"
+            _ce_root_dropped="${_ce_root_counts##* }"
+            if [[ "${_ce_root_dropped:-0}" -gt 0 ]]; then
+                log_info "  Cloud_Enum: root policy kept ${_ce_root_kept} root(s), excluded ${_ce_root_dropped} (--cloud-enum-roots / --cloud-enum-exclude-roots)"
+            fi
             while read -r d; do
                 [[ -z "$d" ]] && continue
                 ce_kw+=("${d%%.*}")
-            done < "$root_domains_file"
+            done < "$_ce_roots_file"
+            rm -f "$_ce_roots_file"
         fi
 
         if [[ ${#ce_kw[@]} -gt 0 ]]; then
