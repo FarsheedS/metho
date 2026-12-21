@@ -59,10 +59,10 @@ For each root domain, discovers subdomains through passive enumeration, historic
 | 1 | Passive subdomain enumeration | Subfaster, crt.name, GitHub-subdomains, AXFR |
 | 2 | Historical URL/subdomain discovery | Waymore (root domains only) |
 | 3 | Consolidate + DNSx resolution + HTTPx Round 1 | dnsx, httpx |
-| 4 | Bundled subdomain wordlist (+ optional CeWL word generation) + DNS brute force | dnsx, optional CeWL (`--with-cewl`). If dnsx is killed at its cap, hits already printed to `bruteforce.debug.log` are salvaged into the results (the `-o` writer buffers and used to lose them) |
-| 4b | Subdomain permutation + resolution | dnsgen, dnsx (`-auto-wildcard`, A + CNAME; only hosts with a record count as resolved; the timeout cap counts 3 queries per name). The complete generated set is ranked before the byte cap is applied (single new label on a seed first, recombinations of seed labels last), and names already in the canonical dataset are not resolved again |
+| 4 | Bundled subdomain wordlist + DNS brute force; CeWL word generation runs concurrently | dnsx, CeWL (enabled by default). CeWL crawls live hosts over HTTP in the background while the base wordlist is brute-forced, then only the words CeWL added beyond the base are resolved in an incremental brute pass. Crawl input is pre-filtered to hosts httpx did not see returning 4xx (except 401/403), 5xx or no response. If dnsx is killed at its cap, hits already printed to `bruteforce.debug.log` are salvaged into the results |
+| 4b | Subdomain permutation + resolution | dnsgen, dnsx (`-auto-wildcard`, A + AAAA + CNAME; only hosts with a record count as resolved; the timeout cap counts 4 queries per name). The complete generated set is ranked before the byte cap is applied (single new label on a seed first, recombinations of seed labels last), and names already in the canonical dataset are not resolved again |
 | 5 | Consolidate + DNSx delta resolution + HTTPx Round 2 | dnsx, httpx |
-| 6 | Web crawling + JavaScript analysis | Katana (+ optional SubDomainizer via `--with-subdomainizer`) |
+| 6 | Web crawling + JavaScript analysis | Katana (+ SubDomainizer, enabled by default). Both consume the same crawlable-host pre-filter as CeWL (`CRAWL_SKIP_4XX`) |
 | 7 | Final consolidation + DNSx delta + HTTPx Round 3 | dnsx, httpx |
 
 Each domain gets its own output subdirectory: `phase1/example.com/`.
@@ -74,7 +74,7 @@ Discovers AWS, Azure, and GCP assets associated with the root domains. This phas
 | Stage | What Happens | Tool(s) |
 |-------|-------------|---------|
 | 1 | Cloud DNS record queries (CNAME/MX/NS/TXT) from canonical dataset | dnsx |
-| 2 | Brute force cloud storage buckets and services (opt-in `--with-cloud-enum`: third-party providers, no rps cap) | Cloud_Enum |
+| 2 | Brute force cloud storage buckets and services (enabled by default; third-party providers, no rps cap). Keywords derive from all roots unless limited with `--cloud-enum-roots` / `--cloud-enum-exclude-roots` | Cloud_Enum |
 | 3 | Extract cloud assets from Phase 1 Katana data | filter_cloud_domains |
 | 4 | Consolidate all cloud assets | — |
 
@@ -88,7 +88,7 @@ Resolves any still-pending hostnames from the canonical DNS dataset, performs de
 | 1b | Reverse DNS (PTR) lookups on resolved IPs → new in-scope hostnames | dnsx |
 | 2 | IP → ASN lookup via whois.cymru.com, falling back to Team Cymru's DNS service. Both failing skips Stage 4 rather than scanning unclassified IPs | nc, dnsx |
 | 3 | Deterministic IP classification (CDN/cloud/dedicated/unknown) | Built-in classification engine |
-| 4 | Fast port scan (naabu, top `NAABU_TOP_PORTS` ports) then service detection (nmap -sV on hosts naabu found open, capped to the top `--nmap-top-ports` most-common ports) — skipped with `--no-port-scan` | naabu, nmap |
+| 4 | Fast port scan (naabu, top `NAABU_TOP_PORTS` ports) then service detection (nmap -sV on hosts naabu found open, capped to the top `--nmap-top-ports` most-common ports) — skipped with `--no-port-scan`. Candidate IPs can be limited per root with `--port-scan-roots` / `--port-scan-exclude-roots` | naabu, nmap |
 | 5 | HTTP probe of hostnames that resolved after Phase 1 (Phase 2/3 resolution) into `phase3/live_hosts_late.txt` | httpx |
 
 ---
@@ -127,7 +127,7 @@ The status vocabulary distinguishes *"this name does not exist"* from *"we could
 
 **That pass runs in Phase 1, immediately after the first resolution round** — before any `include_timeouts` retry. It previously ran only at the top of Phase 3, so Phase 1 Stage 7 and Phase 3 Stage 1 each re-ground the whole timeout pile first. On a measured pile (240-host sample of a real run): 84% NXDOMAIN, 10% SERVFAIL, 5% NODATA. Settling first turns a ~16,000-host retry set into ~1,700 and makes each dead name cost **one** query instead of three or four. It stays conservative — only a positively confirmed NXDOMAIN is promoted, SERVFAIL and every other unconfirmed case keep the `timeout` label — so nothing is written off on a guess.
 
-**Every resolve pass also asks for the resolver's status of each name** (`dnsx -resp`, one query per name; for names that resolved, the proxy's cache answers the repeat within its lifetime — negative answers are not cached, so those cost one extra query): a name the resolver answers `NXDOMAIN` is labelled at once, one it answers `NOERROR` with no A record is `no_records` (*asked and got nothing*), and an A record in that reply is merged like a resolve-pass hit. This matters on resolvers that return NOERROR for an empty zone (Google DoH does): before, every name in such a zone was recorded as `timeout` and the run called DNS broken. `SERVFAIL`, `REFUSED` and any other reply prove nothing and stay `timeout`. `no_records` rows are settled (never retried unless re-opened with `METHO_NXDOMAIN_RECHECK=1`, like `nxdomain`).
+**Every resolve pass also asks for the resolver's status of each name** (`dnsx -resp`, one query per name; for names that resolved, the proxy's cache answers the repeat within its lifetime — negative answers are not cached, so those cost one extra query): a name the resolver answers `NXDOMAIN` is labelled at once, one it answers `NOERROR` with no A record is `no_records` (*asked and got nothing*), and an A record in that reply is merged like a resolve-pass hit — into the resolve-pass row when there is one, including a `cname_only` row (its CNAME is kept and the row becomes `resolved`), or as a fresh row for a host the resolve pass did not return. This matters on resolvers that return NOERROR for an empty zone (Google DoH does): before, every name in such a zone was recorded as `timeout` and the run called DNS broken. `SERVFAIL`, `REFUSED` and any other reply prove nothing and stay `timeout`. `no_records` rows are settled (never retried unless re-opened with `METHO_NXDOMAIN_RECHECK=1`, like `nxdomain`).
 
 Re-discovery does **not** re-open a settled row. CT logs are historical, so the same dead names reappear on every run and resetting them would re-grind the entire pile, undoing the saving above. Set `METHO_NXDOMAIN_RECHECK=1` to re-open `nxdomain`, `no_records`, `bogon` and `cname_only` rows anyway, for when a name is genuinely expected to have come back (a decommissioned hostname reused for a new service, or a dangling CNAME whose target has been re-registered — the settled state most likely to change).
 
@@ -220,16 +220,19 @@ Options:
   --skip-phase {1,2,3}      Skip specific phase(s) — value is validated
   --skip-cloud              Shorthand for --skip-phase 2
   --no-port-scan            Skip the port-scan stage inside Phase 3 (classification still runs)
-  --no-crawl                Skip Katana (and opt-in CeWL/SubDomainizer) web crawling
+  --no-crawl                Skip Katana (and CeWL/SubDomainizer) web crawling
   --no-bruteforce           Skip the dnsx wordlist brute-force stage
-  --with-cewl               Enable CeWL wordlist generation (OFF by default: CeWL has no rate limiter)
-  --with-subdomainizer      Enable SubDomainizer JS scanning (OFF by default: no rate limiter)
-  --with-cloud-enum         Enable cloud_enum bucket brute force (OFF by default: third-party targets, no rps cap)
+  --with-cewl               CeWL wordlist generation (enabled by default; set CEWL_ENABLED=false to
+                            disable — CeWL has no rate limiter)
+  --with-subdomainizer      SubDomainizer JS scanning (enabled by default; set
+                            SUBDOMAINIZER_ENABLED=false to disable — no rate limiter)
+  --with-cloud-enum         cloud_enum bucket brute force (enabled by default; set
+                            CLOUD_ENUM_ENABLED=false to disable — third-party targets, no rps cap)
   --wordlist FILE           Wordlist for Stage 4 DNS brute force (default: bundled 5,000-word wordlists/subdomains.txt)
   --dns-rate-limit N        Aggregate dnsx queries/second to public resolvers (default: 120; divided across workers)
   --port-scan-rate N        naabu packets/second and nmap --max-rate (default: naabu 1000, nmap uncapped)
   --skip-permutation        Disable dnsgen permutation brute force (Stage 4b) for all domains
-  --threads N               Cloud_Enum thread count (default: 1; only used with --with-cloud-enum)
+  --threads N               Cloud_Enum thread count (default: 1; only used when cloud_enum is enabled)
                             dnsx concurrency is transport-aware — see DNSX_THREADS_DOH / DNSX_THREADS_UDP
   --parallel-hosts N        Hosts crawled in parallel per per-host tool (default: 5)
   --parallel-domains N      Root domains processed in parallel in Phase 1 (default: 3; HTTP budget is divided)
@@ -258,6 +261,16 @@ Options:
                             before it is capped, so the slots go to hosts that
                             serve content rather than to whichever hostname
                             sorted first — see "Crawl ranking" below.
+  --crawl-include-errors    Keep 4xx/5xx/no-response hosts in crawl input
+                            (default pre-filters them before CeWL/Katana/
+                            SubDomainizer; CRAWL_SKIP_4XX=0 also disables)
+  --cloud-enum-roots LIST   Comma-separated roots whose keywords feed cloud_enum
+                            (default: all roots; --cloud-enum-keywords is never filtered)
+  --cloud-enum-exclude-roots LIST  Roots excluded from cloud_enum keyword derivation
+  --port-scan-roots LIST    Comma-separated roots whose IPs may be port-scanned
+                            (default: all roots; an IP shared with an excluded or
+                            non-included root is not scanned)
+  --port-scan-exclude-roots LIST  Roots excluded from port scanning
   --domain-timeout N        Per-domain wall-clock cap in seconds (default: 14400;
                             0 = off). Being killed by it drops every later stage
                             for that domain, so set it well above expectation.
@@ -271,7 +284,7 @@ Options:
   --cloud-enum-keywords KW Keywords for cloud_enum brute force (comma-sep, auto-derived from domains)
 ```
 
-> **Flag scope notes:** `--rate-limit` is the target-facing HTTP request budget for httpx and Katana (divided across parallel domain workers; the rate limit paces every request; threads are not clipped to the rate, so a low rate with slow hosts still uses the full thread pool). DNS resolution has a separate `--dns-rate-limit` budget because queries go to public resolvers, not to the target. Port scanning has its own `--port-scan-rate`/`NAABU_RATE` budget. CeWL, SubDomainizer and cloud_enum are opt-in (`--with-*`) because they cannot enforce an exact request rate.
+> **Flag scope notes:** `--rate-limit` is the target-facing HTTP request budget for httpx and Katana (divided across parallel domain workers; the rate limit paces every request; threads are not clipped to the rate, so a low rate with slow hosts still uses the full thread pool). DNS resolution has a separate `--dns-rate-limit` budget because queries go to public resolvers, not to the target. Port scanning has its own `--port-scan-rate`/`NAABU_RATE` budget. CeWL, SubDomainizer and cloud_enum run by default but cannot enforce an exact request rate — disable them with `CEWL_ENABLED=false`, `SUBDOMAINIZER_ENABLED=false` and `CLOUD_ENUM_ENABLED=false` where a program forbids them. Heavy-stage scope can be narrowed per root with `--cloud-enum-roots`/`--cloud-enum-exclude-roots` and `--port-scan-roots`/`--port-scan-exclude-roots` without changing what Phase 1 recon covers.
 >
 > **`--proxy` scope:** when set, the proxy is applied **only** to the passive OSINT sources (crt.name, GitHub pre-flight + github-subdomains, subfaster, waymore). Target DNS resolution, HTTPX, and the Nmap/naabu port scan deliberately stay **direct** so scanning sees real IPs. `curl` and `waymore` route cleanly over SOCKS or HTTP; statically-linked Go tools (subfaster, github-subdomains) honor `HTTP(S)_PROXY` only for an `http://` proxy, so prefer an HTTP proxy URL for full coverage. Note `localhost` inside the container is the container itself — use `host.docker.internal` for a proxy running on the Docker host.
 >
@@ -405,7 +418,11 @@ three shared resources need to be sized against each other.
 | `HTTPX_TIMEOUT_MAX` / `HTTPX_SECONDS_PER_TARGET` | `3600`s / `1` | Wall-clock ceiling for an httpx round, scaled per target, with a per-request-timeout floor (`ceil(targets/threads) × timeout × 3`) so a small round of dead hosts is not killed at the formula cap. httpx was the last stage with **no cap at all**: Phase 1 bounds it indirectly through the per-domain watchdog, but Phase 3's late probe runs with no watchdog above it, so an unbounded round there could hang the whole run. A killed round keeps what it flushed and is recorded as partial |
 | `--rate-limit` | `100`/s | **Aggregate** target-facing HTTP budget for httpx and Katana (open default), divided across workers actually started. httpx threads stay at the transport's pool size regardless of the rate (the rate limit paces requests; clipping threads to a low rate made slow hosts the throughput ceiling). DNS uses `--dns-rate-limit` (120/s default). Pass `--rate-limit 5` for programs that cap automated tools at 5 req/s |
 | `--cewl-max-hosts` / `--crawl-max-hosts` | `300` / `300` | How many live hosts the wordlist and crawl stages may touch per domain. Uncapped they are linear in the live-host count and outlast the domain budget. **Which** hosts they touch now matters as much as how many: the input is ranked before it is capped (see `crawl ranking` below), because a plain `head -n` over an alphabetically sorted live list spent a 300-host budget on `adm.*`/`adminauth.*` — 208 canonical-redirect stubs against 11 real pages |
+| `METHO_WATCHDOG_GRACE` | `10`s | Seconds between the domain watchdog's TERM and KILL after `--domain-timeout` fires. The worker's whole process tree is snapshotted before TERM and any survivor (including a TERM-ignoring descendant reparented after its parent dies) is KILLed when the grace expires |
 | `CRAWL_STAGE_TIMEOUT` | `1800`s | Wall-clock cap per crawl stage, independent of `--domain-timeout`. Raised from 1,200s: at that value a 28,993-hostname run was cut off with SubDomainizer only 63 hosts into its 300, and SubDomainizer was the best hostname source of the run (443 net-new names in those 63, ~22/min versus ~14/min for `github-subdomains`) |
+| `CRAWL_SKIP_4XX` | `1` | Pre-filter crawl input: drop hosts httpx recorded as 4xx (except 401/403), 5xx, or `000`/empty before CeWL/Katana/SubDomainizer spend their caps and crawl budget on them. Hosts absent from `httpx_metadata.tsv` are kept. Set `0` (or `--crawl-include-errors`) to restore the old behaviour |
+| `CLOUD_ENUM_ROOTS` / `CLOUD_ENUM_EXCLUDE_ROOTS` | empty (= all) | Per-root policy for Cloud_Enum keyword derivation (comma-separated roots; exclude wins over include; explicitly supplied `--cloud-enum-keywords` are always kept) |
+| `PORT_SCAN_ROOTS` / `PORT_SCAN_EXCLUDE_ROOTS` | empty (= all) | Per-root policy for port-scan candidates: an IP is scanned only when every hostname mapped to it belongs to an allowed root, evaluated against the hostname suffix and its `root_domain` (so blank/overlapping roots still match; shared IPs and unmapped IPs are skipped, fail closed) |
 | `NAABU_TIMEOUT_MAX` / `NAABU_TOTAL_TIMEOUT_MAX` | `1200`s / `4×` that | Per-chunk and whole-sweep ceilings. naabu's cost is linear in the candidate count, so Phase 3 sweeps the candidate list **in chunks** sized to fit the per-run cap rather than truncating one big run: 6,501 candidates need ~6,800s at the defaults, against a 4,800s sweep budget — so a target that size sweeps in chunks and records the remainder rather than silently truncating |
 | `NMAP_TIMEOUT_MAX` / `NMAP_SECONDS_PER_HOST` | `7200`s / `90` | Wall-clock ceiling for the `nmap -sV` pass, which had **no timeout at all**. Matters most on the fallback path (naabu found nothing, so every candidate goes to `-sV`). A killed nmap keeps what it wrote and is recorded as partial |
 | `DNSX_THREADS_DOH` | `128` | dnsx threads *per worker*. All workers share one DoH proxy, so in-flight = `parallel-domains × 128` |
@@ -666,6 +683,28 @@ How it works:
   that found each hostname (e.g. `subfaster;crt.name;waymore;dnsx-brute`), and
   root-seeded apexes keep the `root` source.
 - All per-root outputs are deduplicated.
+
+### Crawl efficiency — pre-filter, rank, cap, and overlap CeWL with brute force
+
+Before any crawl stage consumes a live-host list, `_filter_crawlable_hosts` drops
+hosts that `httpx_metadata.tsv` already shows returning an uncrawlable status:
+4xx other than 401/403, 5xx, or `000`/empty. Hosts missing from the metadata are
+kept. The filter runs before the cap and is reported (`CeWL: skipped N
+non-crawlable host(s)`); `CRAWL_SKIP_4XX=0` or `--crawl-include-errors` keeps
+the old behaviour.
+
+CeWL no longer blocks Stage 4: `_stage4_cewl_build` runs as a background
+subshell while the base wordlist is brute-forced over DNS, so the HTTP crawl and
+the DNS sweep overlap. When both finish, `_stage4_cewl_finalize` merges the
+CeWL words into `custom_wordlist.txt` and brute-forces only the words CeWL added
+beyond the base list, so no word is resolved twice and coverage is unchanged.
+Stale CeWL artifacts from an earlier run in a reused output directory are
+removed before the stage starts, the wordlist file is replaced atomically (and
+is empty if the build pipeline fails), and CeWL is skipped when DNS is judged dead (`_dns_dead`)
+because its words could only feed the skipped brute-force pass. The main and
+incremental dnsx passes each get their own `BRUTEFORCE_TIMEOUT` / scaled cap, so
+worst-case Stage 4 wall-clock is the sum of the two windows (the incremental
+one is sized to the much smaller CeWL-only word set).
 
 ### Crawl ranking — the cap picks the hosts, not the alphabet
 

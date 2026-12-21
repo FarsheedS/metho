@@ -95,12 +95,30 @@ run_phase1() {
         # sourced function (`timeout` cannot wrap a shell function), guarded by
         # a watchdog that TERMs then KILLs it if it outlives the cap. One stuck
         # domain can no longer gate the whole pool; partial results are kept.
+        local _wd_grace="${METHO_WATCHDOG_GRACE:-10}"
+        [[ "$_wd_grace" =~ ^[0-9]+$ ]] || _wd_grace=10
+        local _wd_marker="${pdir}/.${_d}.watchdog_fired"
+        rm -f "$_wd_marker" 2>/dev/null || true
         process_domain "$_d" "$pdir" "$_phase" &
         local _worker=$!
-        ( sleep "$_cap"; kill -TERM "$_worker" 2>/dev/null; sleep 10; kill -KILL "$_worker" 2>/dev/null ) &
+        # Kill the worker's whole process tree, not only the shell: background
+        # stage jobs (CeWL, Stage-1 sources, crawl subshells) are descendants
+        # and would otherwise keep running against the target after the
+        # watchdog fired. The helper snapshots the tree before TERM so a
+        # TERM-ignoring descendant is still reached by the KILL phase after
+        # reparenting. The marker tells the parent the timeout fired, so the
+        # watchdog is allowed to finish its escalation instead of being
+        # cancelled the moment the worker shell exits.
+        ( sleep "$_cap"; : > "$_wd_marker" 2>/dev/null || true; _metho_kill_tree_escalate "$_worker" "$_wd_grace" ) &
         local _watch=$!
         wait "$_worker" 2>/dev/null; local _rc=$?
-        kill -TERM "$_watch" 2>/dev/null; wait "$_watch" 2>/dev/null
+        if [[ -e "$_wd_marker" ]]; then
+            wait "$_watch" 2>/dev/null || true
+        else
+            kill -TERM "$_watch" 2>/dev/null || true
+            wait "$_watch" 2>/dev/null || true
+        fi
+        rm -f "$_wd_marker" 2>/dev/null || true
         if [[ "$_rc" -gt 128 ]]; then
             # An ERROR, not a warning. The run continues and everything already
             # written is kept, but this domain is INCOMPLETE: it died wherever it
@@ -399,6 +417,384 @@ cewl_filter() {
     tr '[:upper:]' '[:lower:]'
 }
 
+# ── Stage 4 brute-force helpers ─────────────────────────────────────────────
+# One dnsx -d/-w brute-force pass. Extracted so the main pass (base wordlist)
+# and the incremental CeWL-word pass share the same cap sizing, truncation
+# record and killed-writer salvage instead of duplicating them. <out_file> is
+# written by dnsx (-o) and also receives in-domain hostnames salvaged from the
+# debug log when the writer was killed before flushing.
+_dnsx_brute_pass() { # <domain> <wordlist> <out_file> <debug_log> <truncation_stage>
+    local domain="$1" wordlist="$2" out="$3" bf_log="$4" stage="${5:-dnsx-bruteforce}"
+    local n_words=0
+    n_words=$(wc -l < "$wordlist" 2>/dev/null | tr -d '[:space:]')
+    [[ "$n_words" =~ ^[0-9]+$ ]] || n_words=0
+
+    log_info "Running dnsx brute force on ${n_words} words against $domain..."
+    : > "$bf_log"
+    local bruteforce_exit=0
+    local _bf_timeout="${BRUTEFORCE_TIMEOUT:-900}"
+    local _bf_scaled
+    _bf_scaled=$(_dnsx_scaled_cap "$n_words")
+    (( _bf_scaled > _bf_timeout )) && _bf_timeout=$_bf_scaled
+    timeout "$_bf_timeout" dnsx \
+        -d "$domain" \
+        -w "$wordlist" \
+        -r "${RESOLVERS_FILE:-/opt/scripts/wordlists/resolvers.txt}" \
+        -timeout "$(_dnsx_query_timeout)" \
+        -auto-wildcard \
+        -duc -silent \
+        -t "$(_dnsx_threads)" \
+        -rl "$(_dnsx_rate_limit)" \
+        -o "$out" \
+        >> "$bf_log" 2>&1 || bruteforce_exit=$?
+
+    if _was_capped "$bruteforce_exit"; then
+        _record_truncation "$domain" "$stage" "hit its ${_bf_timeout}s cap — brute-force coverage is partial"
+        log_warn "dnsx bruteforce was KILLED at its ${_bf_timeout}s cap — coverage is PARTIAL (see ${bf_log})"
+        tail -5 "$bf_log" 2>/dev/null | sed 's/^/    /'
+    fi
+    # Salvage hits dnsx printed before it was killed. `-o` is buffered, so a
+    # capped run left found names in the debug log (stdout) while the output
+    # file was empty — on a real run two roots lost their only brute hits that
+    # way. Keep only lines that are a hostname of THIS domain (dnsx -silent
+    # prints bare names; warnings carry brackets/spaces).
+    if [[ "$bruteforce_exit" -ne 0 && -s "$bf_log" ]]; then
+        local _salvage="${bf_log}.hits"
+        awk -v d="$domain" '
+            { h = tolower($1); sub(/\.$/, "", h) }
+            h ~ /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/ &&
+            (h == tolower(d) || substr(h, length(h) - length(d)) == "." tolower(d)) { print h }
+        ' "$bf_log" | sort -u > "$_salvage"
+        if [[ -s "$_salvage" ]]; then
+            local _before_n _after_n _salv_n
+            [[ -f "$out" ]] || : > "$out"
+            _before_n=$(wc -l < "$out" | tr -d ' ')
+            cat "$_salvage" >> "$out"
+            sort -u "$out" -o "$out" || true
+            _after_n=$(wc -l < "$out" | tr -d ' ')
+            _salv_n=$(( _after_n - _before_n ))
+            (( _salv_n > 0 )) && log_info "dnsx bruteforce: salvaged ${_salv_n} hit(s) from the debug log that the killed writer had not flushed"
+        fi
+        rm -f "$_salvage"
+    fi
+    if [[ "$bruteforce_exit" -ne 0 ]] && ! _was_capped "$bruteforce_exit"; then
+        log_warn "dnsx bruteforce exited with code ${bruteforce_exit} — see ${bf_log}"
+        tail -5 "$bf_log" 2>/dev/null | sed 's/^/    /'
+    fi
+    return 0
+}
+
+# Per-host CeWL worker. Reads the pre-built per-domain host list; must run with
+# cwd = per-domain directory (the worker subshells inherit it).
+_stage4_cewl_one_host() {
+    local url="$1" depth="${CEWL_DEPTH:-2}"
+    local out="wordlists/.perhost/$(_safe_name "$url").txt"
+    if ! run_cewl "$url" "$depth" | cewl_filter > "$out"; then
+        log_warn "CeWL failed on $url at depth $depth -- retrying at depth 1"
+        run_cewl "$url" 1 | cewl_filter > "$out" || rm -f "$out"
+    fi
+}
+
+# Signal handler for the Stage-4 background CeWL worker: a killed domain
+# worker must not leave the crawl running against the target. Uses a global
+# PID slot (each domain worker is its own shell process) so the trap does not
+# depend on local-variable scope.
+_METHO_STAGE4_CEWL_PID=""
+_stage4_cewl_exit_cleanup() {
+    if [[ -n "${_METHO_STAGE4_CEWL_PID:-}" ]]; then
+        _metho_kill_tree_escalate "$_METHO_STAGE4_CEWL_PID" 2 2>/dev/null || true
+        _METHO_STAGE4_CEWL_PID=""
+    fi
+}
+_stage4_cewl_on_signal() {
+    _stage4_cewl_exit_cleanup
+    exit 143
+}
+
+# Crawl live_subdomains_round1.txt and write wordlists/cewl_wordlist.txt. Runs
+# as a background subshell while the base-wordlist brute pass executes, so the
+# HTTP crawl overlaps the DNS sweep instead of blocking it.
+_stage4_cewl_build() {
+    local _cewl_tmpdir="wordlists/.perhost"
+    mkdir -p "$_cewl_tmpdir"; rm -f "$_cewl_tmpdir"/*
+
+    # Pre-filter hosts httpx already saw returning 4xx/5xx/no response before
+    # the cap is spent on them (CRAWL_SKIP_4XX=0 restores old behaviour).
+    local _crawlable="wordlists/.cewl_crawlable.txt"
+    local _cf _cf_kept _cf_dropped
+    _cf=$(_filter_crawlable_hosts live_subdomains_round1.txt "$_crawlable")
+    _cf_kept="${_cf%% *}"; _cf_dropped="${_cf##* }"
+    if [[ "${_cf_dropped:-0}" -gt 0 ]]; then
+        log_info "CeWL: skipped ${_cf_dropped} non-crawlable host(s) (4xx/5xx/no response)"
+    fi
+
+    local _cewl_in="wordlists/.cewl_input.txt"
+    local _cewl_counts
+    _cewl_counts=$(_cap_crawl_hosts "$_crawlable" "${CEWL_MAX_HOSTS:-300}" "$_cewl_in" "CeWL")
+    rm -f "$_crawlable"
+    local _cewl_kept="${_cewl_counts%% *}" _cewl_all="${_cewl_counts##* }"
+
+    log_info "CeWL: crawling ${_cewl_kept} of ${_cewl_all} hosts (depth ${CEWL_DEPTH:-2}, mem cap ${CEWL_MEM_LIMIT_MB:-1024}MB, ${PARALLEL_HOSTS:-5} in parallel, stage budget ${CRAWL_STAGE_TIMEOUT:-1800}s)..."
+    METHO_STAGE_LABEL="CeWL" \
+    METHO_STAGE_DEADLINE="$(_stage_deadline "${CRAWL_STAGE_TIMEOUT:-1800}")" \
+        bounded_parallel "${PARALLEL_HOSTS:-5}" "$_cewl_in" _stage4_cewl_one_host
+    rm -f "$_cewl_in"
+
+    # Write to a temp file and rename atomically: a killed/early-exiting build
+    # must never leave a partial or previous-run wordlist at the final path.
+    local _cewl_out="wordlists/.cewl_wordlist.txt.new"
+    cat "$_cewl_tmpdir"/*.txt 2>/dev/null | \
+        awk 'length >= 3 && length <= 20' | \
+        grep -E '^([a-z][a-z0-9_-]*[a-z0-9]|[a-z])$' | \
+        sort -u > "$_cewl_out" || : > "$_cewl_out"
+    mv -f "$_cewl_out" wordlists/cewl_wordlist.txt || : > wordlists/cewl_wordlist.txt
+    rm -rf "$_cewl_tmpdir"
+}
+
+# Merge CeWL's words into the recorded wordlist and brute-force ONLY the words
+# CeWL added beyond the base list (already-covered words are not resolved a
+# second time). Hits append to shuffledns_results.txt.
+_stage4_cewl_finalize() { # <domain>
+    local domain="$1"
+    if [[ ! -s wordlists/cewl_wordlist.txt ]]; then
+        log_info "CeWL: no wordlist produced"
+        return 0
+    fi
+    sort -u wordlists/custom_wordlist.txt > wordlists/.base_words.txt
+    comm -13 wordlists/.base_words.txt <(sort -u wordlists/cewl_wordlist.txt) \
+        > wordlists/cewl_only.txt || true
+    cat wordlists/custom_wordlist.txt wordlists/cewl_wordlist.txt 2>/dev/null \
+        | sort -u > wordlists/custom_wordlist.txt.new \
+        && mv wordlists/custom_wordlist.txt.new wordlists/custom_wordlist.txt
+    rm -f wordlists/.base_words.txt
+
+    if [[ ! -s wordlists/cewl_only.txt ]]; then
+        log_info "CeWL: no new words beyond the base wordlist"
+        rm -f wordlists/cewl_only.txt
+        return 0
+    fi
+
+    local _n
+    _n=$(wc -l < wordlists/cewl_only.txt | tr -d '[:space:]')
+    log_info "Wordlist size: $(wc -l < wordlists/custom_wordlist.txt | tr -d '[:space:]') unique words (base + CeWL)"
+    log_info "CeWL: ${_n} word(s) beyond the base wordlist — running incremental brute force"
+    if command -v dnsx &>/dev/null; then
+        local _hits="wordlists/.cewl_brute_results.txt"
+        rm -f "$_hits"
+        _dnsx_brute_pass "$domain" wordlists/cewl_only.txt "$_hits" \
+            bruteforce.cewl.debug.log "dnsx-bruteforce-cewl"
+        if [[ -s "$_hits" ]]; then
+            local _hn
+            _hn=$(wc -l < "$_hits" | tr -d '[:space:]')
+            cat "$_hits" >> shuffledns_results.txt
+            log_success "Subdomains from CeWL-word brute force: ${_hn}"
+        fi
+        rm -f "$_hits"
+    else
+        log_warn "dnsx not found, skipping CeWL-word brute force"
+    fi
+    rm -f wordlists/cewl_only.txt
+}
+
+# Stage 4: wordlist build + CeWL + dnsx brute force. Must run with cwd =
+# per-domain directory. Writes shuffledns_results.txt (sorted) and
+# bruteforce.debug.log.
+_stage4_brute_force() { # <domain> <dns_dead>
+    local domain="$1" _dns_dead="${2:-0}"
+
+    # Step 4a: Build the brute-force wordlist: bundled dictionary + optional
+    # CeWL words from the live hosts.
+    mkdir -p wordlists
+    # Reused output directory: a stale CeWL wordlist from an earlier run must
+    # never survive a background CeWL build that exits early and then be merged
+    # and brute-forced as this run's words.
+    rm -f wordlists/cewl_wordlist.txt wordlists/.cewl_wordlist.txt.new \
+          wordlists/.cewl_crawlable.txt wordlists/.cewl_input.txt \
+          wordlists/cewl_only.txt wordlists/.cewl_brute_results.txt \
+          wordlists/.base_words.txt
+    rm -rf wordlists/.perhost
+    local _base_wordlist
+    _base_wordlist=$(_base_subdomain_wordlist)
+    : > wordlists/custom_wordlist.txt
+    if [[ -n "$_base_wordlist" && -s "$_base_wordlist" ]]; then
+        cp "$_base_wordlist" wordlists/custom_wordlist.txt
+        log_info "Base subdomain wordlist: ${_base_wordlist} ($(wc -l < "$_base_wordlist" | tr -d ' ') words)"
+    fi
+
+    # CeWL crawls the live hosts over HTTP in the background while the base
+    # wordlist is brute-forced, instead of blocking the brute pass. Its words
+    # are merged and resolved incrementally afterwards, so coverage is the same
+    # while the crawl overlaps the DNS sweep.
+    local _cewl_bg_pid=""
+    local _cewl_prev_exit_trap=""
+    if [[ "$CRAWL_ENABLED" == "true" && "$CEWL_ENABLED" == "true" && "$BRUTEFORCE_ENABLED" == "true" && -s live_subdomains_round1.txt ]] && command -v cewl &>/dev/null; then
+        log_warn "CeWL runs without a request-rate option — verify it stays within the program's limit"
+        if [[ "$_dns_dead" == "1" ]]; then
+            log_skip "CeWL skipped for $domain (DNS broken — its words cannot be brute-forced)"
+        else
+            ( _stage4_cewl_build ) &
+            _cewl_bg_pid=$!
+            _METHO_STAGE4_CEWL_PID="$_cewl_bg_pid"
+            _cewl_prev_exit_trap=$(trap -p EXIT 2>/dev/null || true)
+            trap '_stage4_cewl_exit_cleanup' EXIT
+            trap '_stage4_cewl_on_signal' TERM INT HUP
+        fi
+    fi
+
+    # Fallback: use a minimal default wordlist if neither source produced anything
+    if [[ ! -s wordlists/custom_wordlist.txt ]]; then
+        log_warn "No bundled wordlist available, using minimal default wordlist"
+        cat > wordlists/custom_wordlist.txt <<'WORDBASE'
+www
+mail
+api
+dev
+staging
+test
+admin
+portal
+app
+blog
+shop
+store
+cdn
+docs
+git
+ci
+jenkins
+vpn
+remote
+dashboard
+intranet
+internal
+stg
+uat
+prod
+preview
+sandbox
+demo
+beta
+alpha
+old
+new
+backup
+db
+mysql
+postgres
+redis
+elastic
+grafana
+kibana
+monitor
+status
+health
+metrics
+log
+logs
+s3
+assets
+static
+media
+images
+img
+cdn
+content
+cms
+wp
+wordpress
+drupal
+joomla
+api-gw
+gateway
+auth
+login
+sso
+oauth
+id
+identity
+account
+accounts
+user
+users
+profile
+manage
+manager
+panel
+control
+cpanel
+webmail
+mx
+smtp
+imap
+pop
+ftp
+ns1
+ns2
+dns
+WORDBASE
+    fi
+
+    log_info "Wordlist size: $(wc -l < wordlists/custom_wordlist.txt) unique words"
+
+    # Step 4b: dnsx brute force (replaces shuffledns — same wildcard detection,
+    # faster, no massdns dependency). dnsx -auto-wildcard filters wildcard
+    # subdomains (equivalent to shuffledns -sw). -t 500 for high throughput.
+    if [[ "$BRUTEFORCE_ENABLED" != "true" ]]; then
+        log_skip "Stage 4 brute-force skipped (--no-bruteforce)"
+        : > shuffledns_results.txt
+    elif [[ "$_dns_dead" == 1 ]]; then
+        log_skip "Stage 4 brute-force skipped for $domain (DNS broken — see Stage 3)"
+    elif command -v dnsx &>/dev/null; then
+        if [[ ! -s ${RESOLVERS_FILE:-/opt/scripts/wordlists/resolvers.txt} ]]; then
+            log_warn "resolvers file missing or empty: ${RESOLVERS_FILE:-/opt/scripts/wordlists/resolvers.txt} — dnsx bruteforce will fail"
+        fi
+
+        local bruteforce_log="bruteforce.debug.log"
+        _dnsx_brute_pass "$domain" wordlists/custom_wordlist.txt \
+            shuffledns_results.txt "$bruteforce_log" "dnsx-bruteforce"
+
+        if [[ -s shuffledns_results.txt ]]; then
+            local bf_count
+            bf_count=$(wc -l < shuffledns_results.txt)
+            log_success "Subdomains from brute force: ${bf_count} (see ${bruteforce_log})"
+        elif [[ -s "$bruteforce_log" ]]; then
+            log_info "dnsx bruteforce: no output file produced. Last log lines:"
+            tail -3 "$bruteforce_log" 2>/dev/null | sed 's/^/    /'
+        else
+            log_info "dnsx bruteforce: no new subdomains found (no log entries captured)"
+        fi
+    else
+        log_warn "dnsx not found, skipping brute force"
+    fi
+
+    # Wait for the CeWL crawl (started above) and resolve any words it added.
+    if [[ -n "$_cewl_bg_pid" ]]; then
+        local _cewl_rc=0
+        wait "$_cewl_bg_pid" 2>/dev/null || _cewl_rc=$?
+        _cewl_bg_pid=""
+        _METHO_STAGE4_CEWL_PID=""
+        trap - TERM INT HUP
+        if [[ -n "${_cewl_prev_exit_trap:-}" ]]; then
+            eval "$_cewl_prev_exit_trap" 2>/dev/null || trap - EXIT
+        else
+            trap - EXIT
+        fi
+        if [[ "$_cewl_rc" -ne 0 ]]; then
+            log_warn "CeWL background build exited with code ${_cewl_rc} — its words are not used"
+            rm -f wordlists/cewl_wordlist.txt wordlists/.cewl_wordlist.txt.new 2>/dev/null || true
+        else
+            _stage4_cewl_finalize "$domain"
+        fi
+    fi
+
+    # comm (Stage 5 below) requires BOTH inputs sorted. dnsx -o output is
+    # NOT guaranteed sorted. Sorting it in place here fixes the
+    # "comm: file 2 is not in sorted order" error.
+    if [[ -s shuffledns_results.txt ]]; then
+        sort -u shuffledns_results.txt -o shuffledns_results.txt || true
+    fi
+}
+
 # process_domain <domain> <pdir> [all|passive|active]
 #   all     the whole per-domain pipeline (default; unchanged behaviour)
 #   passive Stages 1-2 only (passive enumeration + historical recon)
@@ -629,246 +1025,7 @@ process_domain() {
 
     # ── Stage 4: Brute Force with Custom Wordlist ──────────────────────────
     log_info "Stage 4: Brute force subdomain discovery"
-
-    # Step 4a: Build the brute-force wordlist: bundled dictionary + optional
-    # CeWL words from the live hosts.
-    mkdir -p wordlists
-    local _base_wordlist
-    _base_wordlist=$(_base_subdomain_wordlist)
-    : > wordlists/custom_wordlist.txt
-    if [[ -n "$_base_wordlist" && -s "$_base_wordlist" ]]; then
-        cp "$_base_wordlist" wordlists/custom_wordlist.txt
-        log_info "Base subdomain wordlist: ${_base_wordlist} ($(wc -l < "$_base_wordlist" | tr -d ' ') words)"
-    fi
-
-    if [[ "$CRAWL_ENABLED" == "true" && "$CEWL_ENABLED" == "true" && "$BRUTEFORCE_ENABLED" == "true" && -s live_subdomains_round1.txt ]] && command -v cewl &>/dev/null; then
-        log_warn "CeWL is enabled explicitly and has no request-rate option — verify it stays within the program's limit"
-        # Per-host worker: crawl one URL for words into its own temp file so
-        # concurrent CeWL processes never contend on a shared file.
-        local _cewl_tmpdir="wordlists/.perhost"
-        mkdir -p "$_cewl_tmpdir"; rm -f "$_cewl_tmpdir"/*
-
-        _cewl_one_host() {
-            local url="$1" depth="${CEWL_DEPTH:-2}"
-            local out="${_cewl_tmpdir}/$(_safe_name "$url").txt"
-            if ! run_cewl "$url" "$depth" | cewl_filter > "$out"; then
-                log_warn "CeWL failed on $url at depth $depth -- retrying at depth 1"
-                run_cewl "$url" 1 | cewl_filter > "$out" || rm -f "$out"
-            fi
-        }
-
-        # Cap the crawl set. CeWL is a wordlist builder, not a discovery tool:
-        # its marginal yield collapses after the first hundred or so hosts, but
-        # its cost is linear in the host count and each host may burn 600s plus
-        # a depth-1 retry. On a 4,371-host target that ran for 18 minutes and
-        # was killed by the domain watchdog, so the stage both cost the most and
-        # delivered nothing.
-        local _cewl_in="wordlists/.cewl_input.txt"
-        local _cewl_counts
-        _cewl_counts=$(_cap_crawl_hosts live_subdomains_round1.txt "${CEWL_MAX_HOSTS:-300}" "$_cewl_in" "CeWL")
-        local _cewl_kept="${_cewl_counts%% *}" _cewl_all="${_cewl_counts##* }"
-
-        log_info "CeWL: crawling ${_cewl_kept} of ${_cewl_all} hosts (depth ${CEWL_DEPTH:-2}, mem cap ${CEWL_MEM_LIMIT_MB:-1024}MB, ${PARALLEL_HOSTS:-5} in parallel, stage budget ${CRAWL_STAGE_TIMEOUT:-1800}s)..."
-        METHO_STAGE_LABEL="CeWL" \
-        METHO_STAGE_DEADLINE="$(_stage_deadline "${CRAWL_STAGE_TIMEOUT:-1800}")" \
-            bounded_parallel "${PARALLEL_HOSTS:-5}" "$_cewl_in" _cewl_one_host
-        rm -f "$_cewl_in"
-
-        cat "$_cewl_tmpdir"/*.txt 2>/dev/null | \
-            awk 'length >= 3 && length <= 20' | \
-            grep -E '^([a-z][a-z0-9_-]*[a-z0-9]|[a-z])$' | \
-            sort -u > wordlists/cewl_wordlist.txt || : > wordlists/cewl_wordlist.txt
-        rm -rf "$_cewl_tmpdir"
-        if [[ -s wordlists/cewl_wordlist.txt ]]; then
-            cat wordlists/custom_wordlist.txt wordlists/cewl_wordlist.txt 2>/dev/null \
-                | sort -u > wordlists/custom_wordlist.txt.new \
-                && mv wordlists/custom_wordlist.txt.new wordlists/custom_wordlist.txt
-        fi
-    fi
-
-    # Fallback: use a minimal default wordlist if neither source produced anything
-    if [[ ! -s wordlists/custom_wordlist.txt ]]; then
-        log_warn "No bundled wordlist and no CeWL results, using minimal default wordlist"
-        cat > wordlists/custom_wordlist.txt <<'WORDBASE'
-www
-mail
-api
-dev
-staging
-test
-admin
-portal
-app
-blog
-shop
-store
-cdn
-docs
-git
-ci
-jenkins
-vpn
-remote
-dashboard
-intranet
-internal
-stg
-uat
-prod
-preview
-sandbox
-demo
-beta
-alpha
-old
-new
-backup
-db
-mysql
-postgres
-redis
-elastic
-grafana
-kibana
-monitor
-status
-health
-metrics
-log
-logs
-s3
-assets
-static
-media
-images
-img
-cdn
-content
-cms
-wp
-wordpress
-drupal
-joomla
-api-gw
-gateway
-auth
-login
-sso
-oauth
-id
-identity
-account
-accounts
-user
-users
-profile
-manage
-manager
-panel
-control
-cpanel
-webmail
-mx
-smtp
-imap
-pop
-ftp
-ns1
-ns2
-dns
-WORDBASE
-    fi
-
-    log_info "Wordlist size: $(wc -l < wordlists/custom_wordlist.txt) unique words"
-
-    # Step 4b: dnsx brute force (replaces shuffledns — same wildcard detection,
-    # faster, no massdns dependency). dnsx -auto-wildcard filters wildcard
-    # subdomains (equivalent to shuffledns -sw). -t 500 for high throughput.
-    if [[ "$BRUTEFORCE_ENABLED" != "true" ]]; then
-        log_skip "Stage 4 brute-force skipped (--no-bruteforce)"
-        : > shuffledns_results.txt
-    elif [[ "$_dns_dead" == 1 ]]; then
-        log_skip "Stage 4 brute-force skipped for $domain (DNS broken — see Stage 3)"
-    elif command -v dnsx &>/dev/null; then
-        if [[ ! -s ${RESOLVERS_FILE:-/opt/scripts/wordlists/resolvers.txt} ]]; then
-            log_warn "resolvers file missing or empty: ${RESOLVERS_FILE:-/opt/scripts/wordlists/resolvers.txt} — dnsx bruteforce will fail"
-        fi
-
-        log_info "Running dnsx brute force on $(wc -l < wordlists/custom_wordlist.txt) words against $domain..."
-
-        local bruteforce_log="bruteforce.debug.log"
-        : > "$bruteforce_log"
-        local bruteforce_exit=0
-        local _bf_timeout="${BRUTEFORCE_TIMEOUT:-900}"
-        local _bf_scaled
-        _bf_scaled=$(_dnsx_scaled_cap "$(wc -l < wordlists/custom_wordlist.txt)")
-        (( _bf_scaled > _bf_timeout )) && _bf_timeout=$_bf_scaled
-        timeout "$_bf_timeout" dnsx \
-            -d "$domain" \
-            -w wordlists/custom_wordlist.txt \
-            -r "${RESOLVERS_FILE:-/opt/scripts/wordlists/resolvers.txt}" \
-            -timeout "$(_dnsx_query_timeout)" \
-            -auto-wildcard \
-            -duc -silent \
-            -t "$(_dnsx_threads)" \
-            -rl "$(_dnsx_rate_limit)" \
-            -o shuffledns_results.txt \
-            >> "$bruteforce_log" 2>&1 || bruteforce_exit=$?
-
-        if _was_capped "$bruteforce_exit"; then
-            _record_truncation "$domain" "dnsx-bruteforce" "hit its ${_bf_timeout}s cap — brute-force coverage is partial"
-            log_warn "dnsx bruteforce was KILLED at its ${_bf_timeout}s cap — coverage is PARTIAL (see ${bruteforce_log})"
-            tail -5 "$bruteforce_log" 2>/dev/null | sed 's/^/    /'
-        fi
-        # Salvage hits dnsx printed before it was killed. `-o` is buffered, so a
-        # capped run left found names in the debug log (stdout) while
-        # shuffledns_results.txt was empty — on a real run two roots lost their
-        # only brute hits that way. Keep only lines that are a hostname of THIS
-        # domain (dnsx -silent prints bare names; warnings carry brackets/spaces).
-        if [[ "$bruteforce_exit" -ne 0 && -s "$bruteforce_log" ]]; then
-            local _salvage="${bruteforce_log}.hits"
-            awk -v d="$domain" '
-                { h = tolower($1); sub(/\.$/, "", h) }
-                h ~ /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/ &&
-                (h == tolower(d) || substr(h, length(h) - length(d)) == "." tolower(d)) { print h }
-            ' "$bruteforce_log" | sort -u > "$_salvage"
-            if [[ -s "$_salvage" ]]; then
-                local _before_n _after_n _salv_n
-                [[ -f shuffledns_results.txt ]] || : > shuffledns_results.txt
-                _before_n=$(wc -l < shuffledns_results.txt | tr -d ' ')
-                cat "$_salvage" >> shuffledns_results.txt
-                sort -u shuffledns_results.txt -o shuffledns_results.txt || true
-                _after_n=$(wc -l < shuffledns_results.txt | tr -d ' ')
-                _salv_n=$(( _after_n - _before_n ))
-                (( _salv_n > 0 )) && log_info "dnsx bruteforce: salvaged ${_salv_n} hit(s) from the debug log that the killed writer had not flushed"
-            fi
-            rm -f "$_salvage"
-        fi
-        if [[ "$bruteforce_exit" -ne 0 ]] && ! _was_capped "$bruteforce_exit"; then
-            log_warn "dnsx bruteforce exited with code ${bruteforce_exit} — see ${bruteforce_log}"
-            tail -5 "$bruteforce_log" 2>/dev/null | sed 's/^/    /'
-        fi
-
-        if [[ -s shuffledns_results.txt ]]; then
-            local bf_count
-            bf_count=$(wc -l < shuffledns_results.txt)
-            log_success "Subdomains from brute force: ${bf_count} (see ${bruteforce_log})"
-        elif [[ -s "$bruteforce_log" ]]; then
-            log_info "dnsx bruteforce: no output file produced. Last log lines:"
-            tail -3 "$bruteforce_log" 2>/dev/null | sed 's/^/    /'
-        else
-            log_info "dnsx bruteforce: no new subdomains found (no log entries captured)"
-        fi
-    else
-        log_warn "dnsx not found, skipping brute force"
-    fi
-
-    # comm (Stage 5 below) requires BOTH inputs sorted. dnsx -o output is
-    # NOT guaranteed sorted. Sorting it in place here fixes the
-    # "comm: file 2 is not in sorted order" error.
-    if [[ -s shuffledns_results.txt ]]; then
-        sort -u shuffledns_results.txt -o shuffledns_results.txt || true
-    fi
+    _stage4_brute_force "$domain" "$_dns_dead"
 
     # Add ShuffleDNS results to canonical DNS dataset
     [[ -s shuffledns_results.txt ]] && canonical_dns_add_sources "dnsx-brute" "shuffledns_results.txt" "$domain"
@@ -1034,10 +1191,11 @@ WORDBASE
                 perm_count=$(wc -l < dnsgen_permutations.txt)
                 log_info "  Generated $perm_count permutation candidates, resolving..."
 
-                # Timeout scaled to the candidate count and the DNS rate, at 3
-                # queries per name (A + CNAME plus the wildcard-detection probes).
+                # Timeout scaled to the candidate count and the DNS rate, at 4
+                # queries per name (A + AAAA + CNAME plus the wildcard-detection
+                # probe). AAAA is included so IPv6-only permutations resolve.
                 local _resolve_timeout
-                _resolve_timeout=$(_dnsx_scaled_cap "$perm_count" 3)
+                _resolve_timeout=$(_dnsx_scaled_cap "$perm_count" 4)
 
 
                 local _perm_rc=0
@@ -1049,7 +1207,7 @@ WORDBASE
                 timeout "$_resolve_timeout" dnsx \
                     -l dnsgen_permutations.txt \
                     -silent -auto-wildcard -wt 1 \
-                    -a -cname -json \
+                    -a -aaaa -cname -json \
                     -r "${RESOLVERS_FILE:-/opt/scripts/wordlists/resolvers.txt}" \
                     -t "$(_dnsx_threads)" -timeout "$(_dnsx_query_timeout)" \
                     -rl "$(_dnsx_rate_limit)" \
@@ -1224,8 +1382,16 @@ WORDBASE
         # which the per-domain watchdog ends long before the crawl finishes —
         # and it ends the stages after it too.
         local _ka_in="katana/.crawl_input.txt"
+        local _ka_crawlable="katana/.crawlable.txt"
+        local _ka_cf _ka_cf_dropped
+        _ka_cf=$(_filter_crawlable_hosts live_subdomains_round2.txt "$_ka_crawlable")
+        _ka_cf_dropped="${_ka_cf##* }"
+        if [[ "${_ka_cf_dropped:-0}" -gt 0 ]]; then
+            log_info "Katana: skipped ${_ka_cf_dropped} non-crawlable host(s) (4xx/5xx/no response)"
+        fi
         local _ka_counts _ka_kept _ka_all
-        _ka_counts=$(_cap_crawl_hosts live_subdomains_round2.txt "${CRAWL_MAX_HOSTS:-300}" "$_ka_in" "Katana")
+        _ka_counts=$(_cap_crawl_hosts "$_ka_crawlable" "${CRAWL_MAX_HOSTS:-300}" "$_ka_in" "Katana")
+        rm -f "$_ka_crawlable"
         _ka_kept="${_ka_counts%% *}"; _ka_all="${_ka_counts##* }"
 
         log_info "Katana: crawling ${_ka_kept} of ${_ka_all} hosts (katana cap ${KATANA_CRAWL_DURATION:-9m}, rate ${_ka_rl}/s per process × ${_ka_par} parallel ≤ ${_ka_rate}/s, hard timeout ${KATANA_TIMEOUT:-600}s, stage budget ${CRAWL_STAGE_TIMEOUT:-1800}s)..."
@@ -1297,7 +1463,7 @@ WORDBASE
     # URL can't stall the whole stage for hours.
     (
     if [[ "$SUBDOMAINIZER_ENABLED" == "true" && "$CRAWL_ENABLED" == "true" ]] && [[ -f /opt/tools/SubDomainizer/SubDomainizer.py ]] && [[ -s live_subdomains_round2.txt ]]; then
-        log_warn "SubDomainizer is enabled explicitly and has no request-rate option — verify it stays within the program's limit"
+        log_warn "SubDomainizer runs without a request-rate option — verify it stays within the program's limit"
         mkdir -p subdomainizer
         : > subdomainizer/raw_output.txt
         : > subdomainizer/stdout.log
@@ -1315,8 +1481,16 @@ WORDBASE
         # with it against the same host list, so an uncapped pair doubles the
         # per-host cost of the stage while sharing one domain budget.
         local _sd_in="subdomainizer/.crawl_input.txt"
+        local _sd_crawlable="subdomainizer/.crawlable.txt"
+        local _sd_cf _sd_cf_dropped
+        _sd_cf=$(_filter_crawlable_hosts live_subdomains_round2.txt "$_sd_crawlable")
+        _sd_cf_dropped="${_sd_cf##* }"
+        if [[ "${_sd_cf_dropped:-0}" -gt 0 ]]; then
+            log_info "SubDomainizer: skipped ${_sd_cf_dropped} non-crawlable host(s) (4xx/5xx/no response)"
+        fi
         local _sd_counts _sd_kept _sd_all
-        _sd_counts=$(_cap_crawl_hosts live_subdomains_round2.txt "${CRAWL_MAX_HOSTS:-300}" "$_sd_in" "SubDomainizer")
+        _sd_counts=$(_cap_crawl_hosts "$_sd_crawlable" "${CRAWL_MAX_HOSTS:-300}" "$_sd_in" "SubDomainizer")
+        rm -f "$_sd_crawlable"
         _sd_kept="${_sd_counts%% *}"; _sd_all="${_sd_counts##* }"
 
         log_info "Subdomainizer: scanning ${_sd_kept} of ${_sd_all} hosts (${PARALLEL_HOSTS:-5} in parallel, stage budget ${CRAWL_STAGE_TIMEOUT:-1800}s)..."
@@ -1353,8 +1527,10 @@ WORDBASE
             log_info "Subdomainizer: ran on ${_sd_kept:-0} of ${_sd_all:-0} hosts, nothing found"
         fi
     else
-        if [[ "$SUBDOMAINIZER_ENABLED" != "true" || "$CRAWL_ENABLED" != "true" ]]; then
-            log_skip "SubDomainizer skipped (disabled by default; enable with --with-subdomainizer)"
+        if [[ "$SUBDOMAINIZER_ENABLED" != "true" ]]; then
+            log_skip "SubDomainizer skipped (disabled via SUBDOMAINIZER_ENABLED=false)"
+        elif [[ "$CRAWL_ENABLED" != "true" ]]; then
+            log_skip "SubDomainizer skipped (--no-crawl)"
         else
             log_skip "SubDomainizer skipped (tool missing or no live hosts)"
         fi
