@@ -64,7 +64,10 @@ output. `--skip-cloud` skips this phase; `--cloud-enum-roots` /
 
 **Phase 3 — IP → classification → port scan:** resolve pending hosts, PTR lookups, ASN
 lookup, deterministic IP classification (cdn/cloud/dedicated/unknown), naabu top-ports +
-nmap `-sV`, and an httpx probe of hosts resolved late. `--no-port-scan` skips the scan.
+nmap `-sV`, and an httpx probe of hosts resolved late. Only `dedicated` IPs are
+port-scanned by default (CDN, cloud and unclassified `unknown` IPs are excluded; a short
+well-known-resolver denylist is always dropped). `NMAP_SCAN_UNKNOWN=1` opts unclassified
+IPs back in; `NMAP_INCLUDE_CLOUD=1` opts cloud IPs in. `--no-port-scan` skips the scan.
 
 `canonical_dns.tsv` is the single hostname→DNS source of truth across phases
 (statuses: `resolved`, `cname_only`, `nxdomain`, `no_records`, `timeout`, `bogon`,
@@ -149,8 +152,9 @@ than re-running blind: `--domain-timeout`, `--crawl-max-hosts`, `CRAWL_STAGE_TIM
   `198.18.0.0/15` is a VPN fake-IP view; `10/8`, `172.16/12`, `192.168/16`, `100.64/10`
   are usually genuine internal records, excluded from probing/scanning.
 - **Port scan skipped?** ASN classification failed (both whois.cymru.com and Team Cymru
-  DNS unreachable); the pipeline refuses to scan unclassified IPs. DNS/HTTP/cloud results
-  are unaffected.
+  DNS unreachable); the pipeline refuses to scan when ASN data is unavailable. When ASN
+  data is only partial, IPs classified `unknown` are left out of the port scan by default
+  (`NMAP_SCAN_UNKNOWN=1` includes them). DNS/HTTP/cloud results are unaffected.
 - **Slow on Apple Silicon?** Build natively: `docker run --rm --entrypoint sh metho -c 'uname -m'`
   should print `aarch64`; `x86_64` means emulation.
 

@@ -503,12 +503,32 @@ write_ip_datasets() {
         #
         # Set NMAP_INCLUDE_CLOUD=1 to scan cloud addresses anyway (self-hosted
         # instances on cloud VMs are a legitimate reason to want them).
+        # Unclassified (`unknown`) IPs are excluded from port scanning by default:
+        # they have no ASN/provider data, so there is no way to tell a target's own
+        # server from shared third-party infrastructure (e.g. 1.1.1.1 behind an
+        # in-scope hostname). Set NMAP_SCAN_UNKNOWN=1 to include them explicitly.
+        # A short denylist of well-known public resolver/sinkhole IPs is also
+        # dropped, even when explicitly allowed, to avoid scanning shared services.
+        local _wk_deny
+        _wk_deny="$(mktemp)"
+        cat > "$_wk_deny" <<'WK'
+1.1.1.1
+1.0.0.1
+8.8.8.8
+8.8.4.4
+9.9.9.9
+208.67.222.222
+208.67.220.220
+WK
         if [[ "${NMAP_INCLUDE_CLOUD:-0}" == "1" ]]; then
-            cp "${pdir}/non_cdn_ips.txt" "${pdir}/nmap_candidates.txt"
+            awk -F'\t' 'FILENAME==ARGV[1] {deny[$1]=1; next} FNR>1 && $2 != "cdn" && !($1 in deny) {print $1}' \
+                "$_wk_deny" "$class_tsv" | sort -u -V > "${pdir}/nmap_candidates.txt"
         else
-            awk -F'\t' 'FNR>1 && $2 != "cdn" && $2 != "cloud" {print $1}' "$class_tsv" \
-                | sort -u -V > "${pdir}/nmap_candidates.txt"
+            awk -v inc_unknown="${NMAP_SCAN_UNKNOWN:-0}" -F'\t' \
+                'FILENAME==ARGV[1] {deny[$1]=1; next} FNR>1 && $2 != "cdn" && $2 != "cloud" && (inc_unknown == "1" || $2 == "dedicated") && !($1 in deny) {print $1}' \
+                "$_wk_deny" "$class_tsv" | sort -u -V > "${pdir}/nmap_candidates.txt"
         fi
+        rm -f "$_wk_deny"
     else
         : > "${pdir}/all_resolved_ips.txt"
         : > "${pdir}/cdn_ips.txt"
