@@ -208,18 +208,22 @@ t "classify unknown default" "unknown" "$(classify_ip 1.1.1.1 '' '' false)"
 t "classify empty asn no crash" "unknown" "$(classify_ip 1.1.1.1 '' '' '')"
 
 # ── write_ip_datasets: nmap candidates exclude unknown/cloud + well-known IPs ──
-# (unknown has no ASN/provider scope; 1.1.1.1 must never be port-scanned)
+# (unknown has no ASN/provider scope; well-known resolver IPs must never be scanned)
 _WK="$(mktemp -d)"; mkdir -p "${_WK}/pdir"
 printf 'hostname\troot_domain\tA\n' > "${_WK}/canonical_dns.tsv"
-printf 'a.example.com\texample.com\t1.1.1.1\nb.example.com\texample.com\t104.219.250.37\nc.example.com\texample.com\t34.1.2.3\n' >> "${_WK}/canonical_dns.tsv"
-printf 'a.example.com 1.1.1.1\nb.example.com 104.219.250.37\nc.example.com 34.1.2.3\n' > "${_WK}/domain_ip_map.txt"
-printf '1.1.1.1|AS13335|Cloudflare\n104.219.250.37|AS53667|FranTech\n34.1.2.3|AS16509|Google\n' > "${_WK}/ip_asn_map.txt"
+printf 'a.example.com\texample.com\t1.1.1.1\nb.example.com\texample.com\t104.219.250.37\nc.example.com\texample.com\t34.1.2.3\nd.example.com\texample.com\t198.51.100.7\ne.example.com\texample.com\t8.8.8.8\n' >> "${_WK}/canonical_dns.tsv"
+printf 'a.example.com 1.1.1.1\nb.example.com 104.219.250.37\nc.example.com 34.1.2.3\nd.example.com 198.51.100.7\ne.example.com 8.8.8.8\n' > "${_WK}/domain_ip_map.txt"
+# 198.51.100.7 has no ASN row (-> unknown); 8.8.8.8 is dedicated by ASN but denylisted.
+printf '1.1.1.1|AS13335|Cloudflare\n104.219.250.37|AS53667|FranTech\n34.1.2.3|AS16509|Google\n8.8.8.8|AS53667|FranTech\n' > "${_WK}/ip_asn_map.txt"
 : > "${_WK}/httpx_metadata.tsv"
-(
+_run_wk() { (
     OUTPUT_DIR="${_WK}"; HTTPX_META_TSV="${_WK}/httpx_metadata.tsv"; CANONICAL_DNS_TSV="${_WK}/canonical_dns.tsv"
     write_ip_datasets "${_WK}/domain_ip_map.txt" "${_WK}/ip_asn_map.txt" "${_WK}/pdir" >/dev/null 2>&1
-)
-t "nmap candidates keep dedicated and exclude unknown/cloud/well-known" "104.219.250.37" "$(cat "${_WK}/pdir/nmap_candidates.txt")"
+) }
+_run_wk
+t "nmap candidates keep only dedicated; unknown, cloud, cdn, denylisted dropped" "104.219.250.37" "$(cat "${_WK}/pdir/nmap_candidates.txt")"
+( export NMAP_SCAN_UNKNOWN=1; _run_wk )
+t "NMAP_SCAN_UNKNOWN=1 re-admits unknown but still drops denylisted 8.8.8.8" "$(printf '104.219.250.37\n198.51.100.7')" "$(cat "${_WK}/pdir/nmap_candidates.txt")"
 rm -rf "${_WK}"
 
 # ── canonical_dns add/merge lifecycle ──
@@ -1268,7 +1272,7 @@ for _kv in CRAWL_STAGE_TIMEOUT=999 HTTPX_THREADS_MAX=999 WAYMORE_TIMEOUT=999 \
            DNSGEN_MAX_OUTPUT_BYTES=999 NAABU_RATE=999 NAABU_RETRIES=999 \
            NAABU_TIMEOUT=999 NAABU_TOP_PORTS=999 NAABU_TIMEOUT_MAX=999 \
            NAABU_SECONDS_PER_HOST=999 NAABU_TOTAL_TIMEOUT_MAX=999 \
-           NMAP_TIMEOUT_MAX=999 NMAP_INCLUDE_CLOUD=1 \
+           NMAP_TIMEOUT_MAX=999 NMAP_INCLUDE_CLOUD=1 NMAP_SCAN_UNKNOWN=1 \
            DNSX_RATE_LIMIT=999 NMAP_MAX_RATE=999 RATE_LIMIT=999; do
     _k="${_kv%%=*}"; _v="${_kv#*=}"
     _got="$(env "$_k=$_v" bash -c "source '${SCRIPT_DIR}/lib/utils.sh' >/dev/null 2>&1; printf '%s' \"\${${_k}}\"")"

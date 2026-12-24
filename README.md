@@ -67,7 +67,8 @@ lookup, deterministic IP classification (cdn/cloud/dedicated/unknown), naabu top
 nmap `-sV`, and an httpx probe of hosts resolved late. Only `dedicated` IPs are
 port-scanned by default (CDN, cloud and unclassified `unknown` IPs are excluded; a short
 well-known-resolver denylist is always dropped). `NMAP_SCAN_UNKNOWN=1` opts unclassified
-IPs back in; `NMAP_INCLUDE_CLOUD=1` opts cloud IPs in. `--no-port-scan` skips the scan.
+IPs back in; `NMAP_INCLUDE_CLOUD=1` opts cloud IPs in as well (it restores the old
+non-CDN semantics, which includes unknown IPs; the denylist still applies). `--no-port-scan` skips the scan.
 
 `canonical_dns.tsv` is the single hostname→DNS source of truth across phases
 (statuses: `resolved`, `cname_only`, `nxdomain`, `no_records`, `timeout`, `bogon`,

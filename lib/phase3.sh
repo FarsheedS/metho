@@ -484,7 +484,7 @@ run_phase3() {
     else
         local nmap_count=0
         nmap_count=$(wc -l < "${pdir}/nmap_candidates.txt")
-        log_info "Stage 4: Port scanning ${nmap_count} nmap candidates (non-CDN IPs)"
+        log_info "Stage 4: Port scanning ${nmap_count} nmap candidate IP(s) (dedicated by default; see classify.sh)"
 
         : > "${pdir}/ip_port_pairs.txt"
 
