@@ -286,7 +286,9 @@ classify_ip() {
 #   all_resolved_ips.txt     — all unique resolved IPs
 #   cdn_ips.txt              — IPs classified as CDN
 #   non_cdn_ips.txt           — IPs classified as cloud + dedicated + unknown
-#   nmap_candidates.txt      — IPs classified as dedicated + cloud + unknown (same as non_cdn minus CDN)
+#   nmap_candidates.txt      — IPs classified as dedicated only by default (CDN, cloud and
+#                              unclassified unknown excluded; NMAP_SCAN_UNKNOWN=1 / NMAP_INCLUDE_CLOUD=1
+#                              opt unknown / cloud back in; well-known resolver IPs always dropped)
 #   ip_classification.tsv    — IP  classification  associated_hostnames  root_domains  ASN  ASN_org
 write_ip_datasets() {
     local domain_ip_map="$1"

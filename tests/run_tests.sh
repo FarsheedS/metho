@@ -207,6 +207,21 @@ t "classify asn dedicated number" "dedicated" "$(classify_ip 1.1.1.1 AS53667 '' 
 t "classify unknown default" "unknown" "$(classify_ip 1.1.1.1 '' '' false)"
 t "classify empty asn no crash" "unknown" "$(classify_ip 1.1.1.1 '' '' '')"
 
+# ── write_ip_datasets: nmap candidates exclude unknown/cloud + well-known IPs ──
+# (unknown has no ASN/provider scope; 1.1.1.1 must never be port-scanned)
+_WK="$(mktemp -d)"; mkdir -p "${_WK}/pdir"
+printf 'hostname\troot_domain\tA\n' > "${_WK}/canonical_dns.tsv"
+printf 'a.example.com\texample.com\t1.1.1.1\nb.example.com\texample.com\t104.219.250.37\nc.example.com\texample.com\t34.1.2.3\n' >> "${_WK}/canonical_dns.tsv"
+printf 'a.example.com 1.1.1.1\nb.example.com 104.219.250.37\nc.example.com 34.1.2.3\n' > "${_WK}/domain_ip_map.txt"
+printf '1.1.1.1|AS13335|Cloudflare\n104.219.250.37|AS53667|FranTech\n34.1.2.3|AS16509|Google\n' > "${_WK}/ip_asn_map.txt"
+: > "${_WK}/httpx_metadata.tsv"
+(
+    OUTPUT_DIR="${_WK}"; HTTPX_META_TSV="${_WK}/httpx_metadata.tsv"; CANONICAL_DNS_TSV="${_WK}/canonical_dns.tsv"
+    write_ip_datasets "${_WK}/domain_ip_map.txt" "${_WK}/ip_asn_map.txt" "${_WK}/pdir" >/dev/null 2>&1
+)
+t "nmap candidates keep dedicated and exclude unknown/cloud/well-known" "104.219.250.37" "$(cat "${_WK}/pdir/nmap_candidates.txt")"
+rm -rf "${_WK}"
+
 # ── canonical_dns add/merge lifecycle ──
 WORK="$(mktemp -d)"; OUTPUT_DIR="$WORK"
 init_canonical_dns > /dev/null
